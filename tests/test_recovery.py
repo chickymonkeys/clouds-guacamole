@@ -424,9 +424,12 @@ class FailureTransitions(MockedJobs):
         await self.finish(self.failed_job("bisync aborted", retryable))
         self.assertEqual(list(work.glob("*.lst-old")), [], "its listings were kept")
         self.f.retry_at = 0
+        # Recorded before anything else runs: a sync started meanwhile would read them
         await self.start()
+        self.d.fs = AsyncMock()
         await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
         self.assertEqual(len(list(work.glob("*.lst-old"))), 2)
+        self.d.fs.assert_not_awaited()
 
     async def test_another_error_beside_a_changed_file_is_shown(self) -> None:
         # The file that keeps changing must not hide one that can't be read
@@ -458,6 +461,13 @@ class FailureTransitions(MockedJobs):
         self.assertTrue((await self.start())["force"])
         await self.finish({"success": True})
         self.assertNotIn("force", await self.start(), "and only until it succeeds")
+        # Nor past the longest wait for a file that never settles
+        self.f.force_next = True
+        self.f.error_kind, self.f.backoff = "busy", CHANGED_MAX_BACKOFF
+        self.assertTrue((await self.start())["force"])
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(self.f.error_kind, "changing")
+        self.assertFalse(self.f.force_next)
 
     async def test_a_changing_file_after_a_restart_still_waits(self) -> None:
         # A restart or a resume forgets the backoff, not the kind of error
@@ -1545,6 +1555,9 @@ class RealBisyncRecovery(RecoverySandbox):
         self.assertNotIn("retrying as --resilient is set", log, "no futile retries")
         self.assertEqual(self.f.resync_reason, "")
         self.assertFalse(self.f.attention)
+        # Read from real output as a file saved mid-copy, and nothing else
+        self.assertEqual((self.f.error, self.f.error_kind), ("", "busy"))
+        self.assertEqual(self.f.backoff, CHANGED_RETRY)
         self.f.retry_at = 0
         return saved
 

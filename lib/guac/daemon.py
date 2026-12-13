@@ -1894,12 +1894,13 @@ class Daemon:
                             log.warning(
                                 "sync %s: could not keep a listing backup: %s", f.id, e
                             )
-                    # "Sync anyway" still applies once the edits settle
-                    f.force_next = f.force_next or f.run_forced
                     other = _other_sync_error(text, err)
                     # Counted by its own kind: a backoff left by a network outage isn't a streak
                     streak = f.error_kind in ("busy", "changing")
                     stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
+                    # "Sync anyway" still applies once the edits settle, though not for ever:
+                    # by the longest wait, what it applied to may have changed
+                    f.force_next = f.force_next or (f.run_forced and not stuck)
                     if other:
                         # Something else failed too: say so, and wait as for any error
                         f.backoff = min(
