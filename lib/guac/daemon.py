@@ -1570,10 +1570,6 @@ class Daemon:
             self._persist_folder(f)
         worker = await self._start_worker(f)
         try:
-            if not f.run_resync:
-                await self._finish_copies(
-                    f, worker.rcc, params["path1"], link, params["backupDir2"]
-                )
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
         except Exception:
             await self._stop_worker(f.id)
@@ -1739,6 +1735,9 @@ class Daemon:
             transient = _transient_failure(blob)
             # The whole output: the cause often comes long before the critical line
             changed = bisync.changed_under_sync(text, err)
+            # The file changing is the cause only when nothing else failed too
+            if changed is not None and bisync.other_sync_error(text, err):
+                changed = None
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
@@ -1813,21 +1812,14 @@ class Daemon:
                     # the listings this one began with. A resync now would meet the same edits
                     # mid-copy and fail as a repair. A resync that met them stays pending.
                     if not was_resync:
-                        self._restore_listings(f)
-                    other = bisync.other_sync_error(text, err)
+                        self._record_stopped_sync(f, text)
                     # Counted by its own kind: a backoff left by a network outage isn't a streak
                     streak = f.error_kind in ("busy", "changing")
                     stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
-                    # "Sync anyway" still applies once the edits settle, though not for ever:
-                    # by the longest wait, what it applied to may have changed
-                    f.force_next = f.force_next or (f.run_forced and not stuck)
-                    if other:
-                        # Something else failed too: say so, and wait as for any error
-                        f.backoff = min(
-                            max(f.backoff * 2 if f.error_kind == "other" else 0, 60.0),
-                            1800.0,
-                        )
-                    elif streak:
+                    # "Sync anyway" still applies once the edits settle, for one retry: after
+                    # that, what the user agreed to may no longer be what it would apply
+                    f.force_next = f.force_next or (f.run_forced and not streak)
+                    if streak:
                         # A restart or a resume forgets the backoff, not the streak
                         f.backoff = min(
                             max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
@@ -1836,9 +1828,7 @@ class Daemon:
                         f.backoff = CHANGED_RETRY
                     f.retry_at = now + f.backoff
                     name = f" ({util.neutralize_controls(changed)})" if changed else ""
-                    if other:
-                        f.error, f.error_kind = util.clean_error(other), "other"
-                    elif stuck:
+                    if stuck:
                         # Still at the longest wait, some ten minutes on: a file never quiet, or
                         # a cloud that changes what it stores. Waiting won't fix either
                         f.error = (
@@ -1883,7 +1873,7 @@ class Daemon:
                     # next ordinary sync. A resync would bring back files deleted since the
                     # last sync. Should the backups be gone, that sync says so and repairs.
                     if not was_resync:
-                        self._restore_listings(f)
+                        self._record_stopped_sync(f, text)
                     if f.error_kind in ("busy", "changing"):
                         # The waits for a changing file aren't this error's to double
                         f.backoff = 0
@@ -1913,37 +1903,21 @@ class Daemon:
         self.mark()
         self.wake()
 
-    def _restore_listings(self, f: Folder) -> None:
-        """See bisync.restore_listings. Not awaited: until this result is recorded, nothing may
-        start another sync of the folder, which would read the listings."""
+    def _record_stopped_sync(self, f: Folder, output: str) -> None:
+        """Have the next sync carry on from what a sync that stopped did: put back the listings
+        it set aside, and record in them what it copied (bisync.restore_listings,
+        bisync.record_copies). Not awaited: until this result is recorded, nothing may start
+        another sync of the folder, which would read the listings."""
+        workdir = paths.bisync_dir(f.id)
         try:
-            if bisync.restore_listings(paths.bisync_dir(f.id)):
+            if bisync.restore_listings(workdir):
                 log.info("sync %s: the next one carries on from where it began", f.id)
-        except OSError as e:
-            log.warning("sync %s: could not restore its listings: %s", f.id, e)
-
-    async def _finish_copies(
-        self, f: Folder, rcc: RcClient, cloud: str, local: str, backup: str
-    ) -> None:
-        """See bisync.finish_copies. Whatever goes wrong here is left to the sync itself."""
-
-        async def rc(method: str, params: dict[str, Any], timeout: float) -> Any:
-            return await self.rc(method, params, timeout=timeout, client=rcc)
-
-        async def in_thread(fn: Callable, *args: Any) -> Any:
-            return await self.fs(fn, *args, timeout=30)
-
-        try:
-            for name in await bisync.finish_copies(
-                paths.bisync_dir(f.id), cloud, local, backup, rc, in_thread
-            ):
+            if copied := bisync.record_copies(workdir, output):
                 log.info(
-                    "sync %s: finished copying %s, saved again since",
-                    f.id,
-                    util.neutralize_controls(name),
+                    "sync %s: recorded %d file(s) it had copied", f.id, len(copied)
                 )
-        except Exception:
-            log.exception("sync %s: could not finish the copies of the last one", f.id)
+        except (OSError, ValueError) as e:
+            log.warning("sync %s: could not record where it stopped: %s", f.id, e)
 
     def _keep_changes_waiting(self, f: Folder) -> None:
         """A sync that didn't finish may not have carried the edits it set out with."""

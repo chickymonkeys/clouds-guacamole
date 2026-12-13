@@ -12,15 +12,12 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from guac.bisync import (
-    Echo,
     Entry,
     changed_under_sync,
     other_sync_error,
-    rc_entry,
     read_listing,
+    record_copies,
     restore_listings,
-    same_version,
-    unfinished_copies,
 )
 
 HEADER = "# bisync listing v1 from 2026-12-13T12:00:00.000000000+0100\n"
@@ -95,6 +92,13 @@ class SyncErrors(unittest.TestCase):
                 "ERROR : Bisync aborted. Must run --resync to recover."
             )
         )
+        # Nor in an ERROR line's file name
+        named = "ERROR : notes/why corrupted on transfer.md: Failed to copy: permission denied"
+        self.assertIsNone(changed_under_sync(named))
+        self.assertEqual(
+            other_sync_error(named),
+            "notes/why corrupted on transfer.md: Failed to copy: permission denied",
+        )
         # The job's own error counts as one, prefix or not
         self.assertEqual(
             changed_under_sync("", "Bisync critical error: corrupted on transfer: x"),
@@ -145,22 +149,7 @@ class Listings(unittest.TestCase):
         # The same instant, written from another time zone
         self.assertEqual(files["café/\t\udc80.md"].mtime_ns, 1797159600 * 10**9)
 
-    def test_same_version(self) -> None:
-        a = Entry(5, 1_000_000_000)
-        self.assertTrue(same_version(a, Entry(5, 1_000_400_000), 1_000_000))
-        self.assertFalse(same_version(a, Entry(5, 1_002_000_000), 1_000_000))
-        self.assertFalse(same_version(a, Entry(6, 1_000_000_000), 1_000_000))
-        self.assertFalse(same_version(a, None, 1_000_000))
-
-    def testrc_entry(self) -> None:
-        item = {"Size": 5, "ModTime": "2026-12-13T12:00:00.123456789+01:00"}
-        self.assertEqual(rc_entry({"item": item}), Entry(5, 1797159600123456789))
-        item["ModTime"] = "2026-12-13T11:00:00.5Z"
-        self.assertEqual(rc_entry({"item": item}), Entry(5, 1797159600500000000))
-        self.assertIsNone(rc_entry({"item": None}))
-        self.assertIsNone(rc_entry({"item": {**item, "IsDir": True}}))
-
-    def pairs(
+    def stopped(
         self,
         *,
         cloud: list[str],
@@ -168,19 +157,22 @@ class Listings(unittest.TestCase):
         cloud_then: list[str],
         local_then: list[str],
     ) -> None:
+        """Listings as a sync that stopped leaves them: those it began with, put back, and
+        the newer ones it made of both sides."""
         write(self.work / "x.path1.lst", *cloud, age=60)
         write(self.work / "x.path2.lst", *local, age=60)
         write(self.work / "x.path1.lst-new", *cloud_then)
         write(self.work / "x.path2.lst-new", *local_then)
 
-    def test_unfinished_copies(self) -> None:
-        later = "2026-12-13T12:05:00.000000000+0100"
-        self.pairs(
+    def test_record_copies(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
             cloud=[
                 line("same", 1),
                 line("up", 1),
                 line("down", 1),
                 line("both", 1),
+                line("not yet", 1),
                 line("gone", 1),
             ],
             local=[
@@ -188,6 +180,7 @@ class Listings(unittest.TestCase):
                 line("up", 1),
                 line("down", 1),
                 line("both", 1),
+                line("not yet", 1),
                 line("gone", 1),
             ],
             cloud_then=[
@@ -195,6 +188,7 @@ class Listings(unittest.TestCase):
                 line("up", 1),
                 line("down", 2, later),
                 line("both", 2, later),
+                line("not yet", 1),
                 line("gone", 1),
             ],
             local_then=[
@@ -202,33 +196,54 @@ class Listings(unittest.TestCase):
                 line("up", 2, later),
                 line("down", 1),
                 line("both", 3, later),
-                line("new", 4, later),
+                line("not yet", 5, later),
+                line("new: a", 4, later),
             ],
         )
-        self.assertEqual(
-            unfinished_copies(self.work),
-            [
-                Echo("down", False, Entry(2, 1797159900 * 10**9)),
-                Echo("new", True, Entry(4, 1797159900 * 10**9)),
-                Echo("up", True, Entry(2, 1797159900 * 10**9)),
-            ],
-            "changed on one side only, and still there: not both, nor a deletion",
+        before = (self.work / "x.path1.lst").stat().st_mtime_ns
+        output = (
+            "2026/12/13 12:05:01 INFO  : up: Copied (replaced existing)\n"
+            "2026/12/13 12:05:01 INFO  : new: a: Copied (new)\n"
+            "2026/12/13 12:05:01 INFO  : down: Copied (replaced existing)\n"
+            "2026/12/13 12:05:01 INFO  : both: Copied (new)\n"
+            "2026/12/13 12:05:02 ERROR : big: corrupted on transfer: md5 hashes differ\n"
         )
+        self.assertEqual(record_copies(self.work, output), ["down", "new: a", "up"])
+        for side in ("path1", "path2"):
+            files = read_listing(self.work / f"x.{side}.lst")
+            self.assertEqual(files["up"], Entry(2, 1797159900123456789), side)
+            self.assertEqual(files["down"], Entry(2, 1797159900123456789), side)
+            self.assertEqual(files["new: a"].size, 4, side)
+            self.assertEqual(files["not yet"].size, 1, f"{side}: never copied")
+            self.assertEqual(
+                files["both"].size, 1, f"{side}: a conflict, left to bisync"
+            )
+            self.assertIn("gone", files, f"{side}: deletions are left to bisync")
+        self.assertEqual((self.work / "x.path1.lst").stat().st_mtime_ns, before)
+        self.assertEqual(record_copies(self.work, output), [], "recorded once only")
+        for side in ("path1", "path2"):
+            self.assertEqual(read_listing(self.work / f"x.{side}.lst")["up"].size, 2)
 
-    def test_no_unfinished_copies_after_a_finished_sync(self) -> None:
-        self.pairs(
+    def test_nothing_to_record(self) -> None:
+        self.stopped(
             cloud=[line("up", 1)],
             local=[line("up", 1)],
             cloud_then=[line("up", 1)],
             local_then=[line("up", 2)],
         )
+        copied = "INFO  : up: Copied (new)\n"
+        self.assertEqual(
+            record_copies(self.work, "ERROR : up: corrupted on transfer"), []
+        )
         for p in self.work.glob("*.lst-new"):
             t = time.time() - 120
             os.utime(p, (t, t))
-        self.assertEqual(unfinished_copies(self.work), [], "older than the listings")
+        self.assertEqual(
+            record_copies(self.work, copied), [], "older than the listings"
+        )
         for p in self.work.glob("*.lst-new"):
             p.unlink()
-        self.assertEqual(unfinished_copies(self.work), [])
+        self.assertEqual(record_copies(self.work, copied), [])
 
 
 class ListingRestore(unittest.TestCase):

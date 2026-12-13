@@ -8,19 +8,19 @@ A sync that aborts renames the listings to *.lst-err, so the next one can't run 
 
 import os
 import re
-from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
-
-from .rc import RcError
+from typing import NamedTuple
 
 # The log level opens the line, after the date and time if any: a file name can say anything
 _ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
-_CHANGED_PHRASES = ("corrupted on transfer", "source file is being updated")
-_CHANGED_FILE_RE = re.compile(
-    r"(?!Bisync )(\S.*?): (?:Failed to copy: )?"
-    r"(?:corrupted on transfer|can't copy - source file is being updated)"
+_CHANGED = r"(?:corrupted on transfer|can't copy - source file is being updated)"
+# Where rclone puts these: after the file's name (which may hold ": " itself), or as the cause
+# bisync gives for aborting. Never just anywhere: a name can hold the same words
+_CHANGED_FILE_RE = re.compile(rf"^(?!Bisync )(\S.*?): (?:Failed to copy: )?{_CHANGED}")
+_CHANGED_CAUSE_RE = re.compile(rf"^Bisync critical error: {_CHANGED}")
+_IO_ERRORS_RE = re.compile(
+    r"(?:^|: )not deleting (?:files|directories) as there were IO errors$"
 )
 _PARTIAL_SUFFIX_RE = re.compile(r"\.[0-9a-f]{8}\.partial$")
 
@@ -42,23 +42,21 @@ def changed_under_sync(text: str, err: str = "") -> str | None:
     bisync retries the copy within the sync, and aborts only when every retry meets a save.
     """
     errors = sync_errors(text, err)
-    if not any(p in e.lower() for e in errors for p in _CHANGED_PHRASES):
-        return None
     for e in errors:
         if m := _CHANGED_FILE_RE.match(e):
             return _PARTIAL_SUFFIX_RE.sub("", m.group(1).strip())
-    return ""
+    return "" if any(_CHANGED_CAUSE_RE.match(e) for e in errors) else None
 
 
 def other_sync_error(text: str, err: str = "") -> str:
     """The first error of a failed sync that isn't a file changing under it, nor what follows
     from one ("" when there is none): a file that couldn't be read fails the same sync."""
     for e in sync_errors(text, err):
-        low = e.lower()
         if (
-            any(p in low for p in _CHANGED_PHRASES)
-            or "as there were io errors" in low
-            or low.startswith("bisync aborted")
+            _CHANGED_FILE_RE.match(e)
+            or _CHANGED_CAUSE_RE.match(e)
+            or _IO_ERRORS_RE.search(e)
+            or e.lower().startswith("bisync aborted")
         ):
             continue
         return e
@@ -111,15 +109,6 @@ class Entry(NamedTuple):
     mtime_ns: int
 
 
-class Echo(NamedTuple):
-    """A file a sync that didn't finish set out to copy (upload: from this device to the
-    cloud), and how its source was when that sync listed it."""
-
-    name: str
-    upload: bool
-    entry: Entry
-
-
 _LINE_RE = re.compile(
     r'^(\S) +(-?\d+) (\S+) (\S+) (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{9})([+-]\d{4}) (".+")$'
 )
@@ -168,159 +157,111 @@ def _go_unquote(quoted: str) -> str:
     return out.decode("utf-8", "surrogateescape")
 
 
-def read_listing(path: Path) -> dict[str, Entry]:
-    """The files of a bisync listing (directories left out), by name. Lines it can't read are
-    left out too: those files are left to bisync."""
+class _Listing(NamedTuple):
+    head: list[str]  # the comment lines bisync starts a listing with
+    lines: dict[str, str]  # each file's line, by its name as bisync quotes it
+    files: dict[str, Entry]  # each file's size and modification time, by that name
+
+
+def _read(path: Path) -> _Listing:
+    head: list[str] = []
+    lines: dict[str, str] = {}
     files: dict[str, Entry] = {}
     with open(path, encoding="utf-8", errors="surrogateescape") as fh:
-        for line in fh:
-            m = _LINE_RE.match(line.rstrip("\n"))
-            if not m or m.group(1) == "d":
+        for raw in fh:
+            text = raw.rstrip("\n")
+            if text.startswith("#"):
+                head.append(text)
+                continue
+            m = _LINE_RE.match(text)
+            if not m:
                 continue
             try:
                 when = datetime.strptime(m.group(5) + m.group(7), "%Y-%m-%dT%H:%M:%S%z")
-                name = _go_unquote(m.group(8))
             except ValueError:
                 continue
-            files[name] = Entry(
-                int(m.group(2)), int(when.timestamp()) * 10**9 + int(m.group(6))
-            )
-    return files
+            lines[m.group(8)] = text
+            if m.group(1) != "d":
+                files[m.group(8)] = Entry(
+                    int(m.group(2)), int(when.timestamp()) * 10**9 + int(m.group(6))
+                )
+    return _Listing(head, lines, files)
 
 
-def unfinished_copies(workdir: Path, limit: int = 200) -> list[Echo]:
-    """What a sync that didn't finish set out to copy, from the listings it began with.
+def _write(path: Path, listing: _Listing) -> None:
+    """Lines keep their order, new ones last: bisync reads a listing into a map. So does the
+    file's time: restore_listings and record_copies tell bisync's own writes apart by it."""
+    st = path.stat()
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.writelines(text + "\n" for text in listing.head)
+        fh.writelines(text + "\n" for text in listing.lines.values())
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, path)
 
-    Such a sync leaves its new listings behind (a finished one removes them), newer than the
-    listings it started from. Every file changed on one side only between the two was to be
-    copied to the other side. Those it did copy now look changed on both sides to the next
-    sync, and become a conflict copy once saved again: see finish_copies. Files
-    changed on both sides were conflicts already, and are left to bisync.
+
+def read_listing(path: Path) -> dict[str, Entry]:
+    """The files of a bisync listing (directories left out), by name. Lines it can't read are
+    left out too."""
+    return {_go_unquote(q): e for q, e in _read(path).files.items()}
+
+
+_COPIED_RE = re.compile(r"^[\d/:. ]*INFO\s*:\s*(.+): Copied \([^)]*\)$", re.MULTILINE)
+
+
+def record_copies(workdir: Path, output: str) -> list[str]:
+    """Write into the listings what a sync that stopped had already copied, as bisync would
+    have done had it finished. What it recorded, by name.
+
+    Without it, the next sync compares with the listings from before the stopped one, finds
+    such a file changed on both sides, and keeps both versions once the file is saved again,
+    one as a conflict copy, though one is only this device's own earlier version. Recorded, a
+    later save is a change on one side only; a change on both sides (another device saved the
+    file meanwhile) is still a conflict, as it should be.
+
+    A file counts as copied when the stopped sync had it to copy (changed on one side only,
+    from its own listings: the *.lst-new it leaves behind) and its output says "Copied". The
+    version recorded on both sides is the one it listed then on the side it copied from.
     """
     current, began = _pairs(workdir, ".lst"), _pairs(workdir, ".lst-new")
     names = set(current) & set(began)
     if len(names) != 1:
         return []
     name = names.pop()
-    (l1, l2), (n1, n2) = current[name], began[name]
-    if max(n1.stat().st_mtime, n2.stat().st_mtime) <= max(
-        l1.stat().st_mtime, l2.stat().st_mtime
+    (l1_path, l2_path), (n1_path, n2_path) = current[name], began[name]
+    if max(n1_path.stat().st_mtime, n2_path.stat().st_mtime) <= max(
+        l1_path.stat().st_mtime, l2_path.stat().st_mtime
     ):
         return []  # left over from before the last sync that finished
-    cloud, local = read_listing(l1), read_listing(l2)
-    cloud_then, local_then = read_listing(n1), read_listing(n2)
-    copies = []
-    for f in sorted(set(cloud_then) | set(local_then)):
-        cloud_changed = cloud_then.get(f) != cloud.get(f)
-        local_changed = local_then.get(f) != local.get(f)
-        if local_changed and not cloud_changed and f in local_then:
-            copies.append(Echo(f, True, local_then[f]))
-        elif cloud_changed and not local_changed and f in cloud_then:
-            copies.append(Echo(f, False, cloud_then[f]))
-    return copies[:limit]
-
-
-def same_version(a: Entry | None, b: Entry | None, window_ns: int) -> bool:
-    """Whether two files are the same version, as bisync compares them: size and modification
-    time, within the coarser side's precision."""
-    return (
-        a is not None
-        and b is not None
-        and a.size == b.size
-        and abs(a.mtime_ns - b.mtime_ns) <= window_ns
-    )
-
-
-def stat_entry(path: str) -> Entry | None:
-    """A local file's size and modification time, as bisync lists them; None for anything
-    but a file."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return Entry(st.st_size, st.st_mtime_ns) if os.path.isfile(path) else None
-
-
-_RFC3339_RE = re.compile(r"^(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
-
-
-def rc_entry(res: dict[str, Any]) -> Entry | None:
-    """A cloud file's size and modification time from operations/stat; None for anything but
-    a file, or a time that doesn't read."""
-    item = res.get("item")
-    if not isinstance(item, dict) or item.get("IsDir"):
-        return None
-    m = _RFC3339_RE.match(str(item.get("ModTime", "")))
-    if not m:
-        return None
-    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
-    try:
-        when = datetime.fromisoformat(m.group(1) + zone)
-    except ValueError:
-        return None
-    frac = int((m.group(2) or "0").ljust(9, "0"))
-    return Entry(int(item.get("Size", -1)), int(when.timestamp()) * 10**9 + frac)
-
-
-FINISH_COPY_MAX_SIZE = 64 << 20  # larger files a stopped sync copied are left to bisync
-
-
-async def finish_copies(
-    workdir: Path,
-    cloud: str,
-    local: str,
-    local_backup: str,
-    rc: Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]],
-    in_thread: Callable[..., Awaitable[Any]],
-) -> list[str]:
-    """Finish what a sync that stopped had copied, wherever the file was saved again since on
-    the side it came from. What it copied, by name.
-
-    The next sync compares with the listings from before the stopped one, so it finds such a
-    file changed on both sides and keeps both versions, one as a conflict copy, though one is
-    only this device's own earlier version. Copied over first, both sides are the same, which
-    bisync takes as agreed. Only while the other side still holds exactly what was copied:
-    changed in any other way (another device saved the file meanwhile) it's a real conflict,
-    and bisync keeps both. A local file replaced goes to local_backup, as in a sync. A copy
-    that fails is left to bisync.
-    """
-    copies = await in_thread(unfinished_copies, workdir)
-    if not copies:
+    copied = {m.group(1).strip() for m in _COPIED_RE.finditer(output)}
+    if not copied:
         return []
-    # A cloud keeping no modification times (or keeping them coarsely) can't tell this
-    # device's copy from another's
-    window = int(
-        (await rc("operations/fsinfo", {"fs": cloud}, 30)).get("Precision") or 0
-    )
-    if not 0 < window <= 10**9:
-        return []
+    l1, l2, n1, n2 = (_read(p) for p in (l1_path, l2_path, n1_path, n2_path))
     done = []
-    for c in copies:
-        if c.entry.size > FINISH_COPY_MAX_SIZE:
-            continue
-        here = await in_thread(stat_entry, os.path.join(local, c.name))
-        there = rc_entry(
-            await rc("operations/stat", {"fs": cloud, "remote": c.name}, 30)
-        )
-        src, dst = (here, there) if c.upload else (there, here)
-        if src is None or same_version(src, c.entry, window):
-            continue  # not saved again since
-        if not same_version(dst, c.entry, window):
-            continue  # not copied, or changed since by someone else
-        params: dict[str, Any] = {"srcFs": local, "dstFs": cloud}
-        if not c.upload:
-            params = {
-                "srcFs": cloud,
-                "dstFs": local,
-                "_config": {"BackupDir": local_backup},
-            }
+    for q in sorted(set(n1.files) | set(n2.files)):
+        cloud_changed = n1.files.get(q) != l1.files.get(q)
+        local_changed = n2.files.get(q) != l2.files.get(q)
+        if cloud_changed == local_changed:
+            continue  # unchanged, or a conflict already
+        source = n1 if cloud_changed else n2
+        if q not in source.files:
+            continue  # a deletion
         try:
-            await rc(
-                "operations/copyfile",
-                {**params, "srcRemote": c.name, "dstRemote": c.name},
-                300,
-            )
-        except RcError:
-            continue  # saved yet again mid-copy, most likely
-        done.append(c.name)
+            if _go_unquote(q) not in copied:
+                continue
+        except (ValueError, IndexError):
+            continue
+        line = source.lines[q]
+        # In the new listings too, which bisync replaces when it next lists: recorded twice,
+        # the old version would otherwise look like the change, and be recorded back
+        l1.lines[q] = l2.lines[q] = n1.lines[q] = n2.lines[q] = line
+        done.append(_go_unquote(q))
+    if done:
+        for path, listing in (
+            (l1_path, l1),
+            (l2_path, l2),
+            (n1_path, n1),
+            (n2_path, n2),
+        ):
+            _write(path, listing)
     return done

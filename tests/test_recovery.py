@@ -433,8 +433,10 @@ class FailureTransitions(MockedJobs):
         await self.finish(self.failed_job(UNREACHABLE))
         self.assertEqual(len(list(work.glob("*.lst"))), 2)
 
-    async def test_another_error_beside_a_changed_file_is_shown(self) -> None:
-        # The file that keeps changing must not hide one that can't be read
+    async def test_another_error_beside_a_changed_file_is_handled_as_before(
+        self,
+    ) -> None:
+        # The file that kept changing isn't what stopped this sync: one that can't be read is
         await self.start()
         await self.finish(
             self.failed_job(
@@ -442,11 +444,16 @@ class FailureTransitions(MockedJobs):
                 "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
             )
         )
-        self.assertIn("permission denied", self.f.error)
-        self.assertEqual(self.f.error_kind, "other")
-        self.assertEqual(self.f.backoff, 60)
-        self.assertEqual(self.f.resync_reason, "", "still no resync")
-        self.assertFalse(self.f.attention)
+        self.assertEqual(self.f.resync_reason, "recover")
+        self.assertNotEqual(self.f.error_kind, "busy")
+        self.assertTrue((await self.start())["resync"])
+        await self.finish(
+            self.failed_job(
+                "bisync aborted",
+                "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
+            )
+        )
+        self.assertEqual(self.state()["attentionCode"], "resync_failed")
 
     async def test_a_forced_sync_meeting_a_changed_file_is_retried_forced(self) -> None:
         self.f.initialized = True
@@ -463,12 +470,15 @@ class FailureTransitions(MockedJobs):
         self.assertTrue((await self.start())["force"])
         await self.finish({"success": True})
         self.assertNotIn("force", await self.start(), "and only until it succeeds")
-        # Nor past the longest wait for a file that never settles
+        # Nor for a second retry: by then what it would apply may have changed
         self.f.force_next = True
-        self.f.error_kind, self.f.backoff = "busy", CHANGED_MAX_BACKOFF
+        self.assertTrue((await self.start())["force"])
+        self.d._mark_folder_dirty(self.f, time.time())
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertTrue(self.f.force_next)
+        self.f.retry_at = 0
         self.assertTrue((await self.start())["force"])
         await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
-        self.assertEqual(self.f.error_kind, "changing")
         self.assertFalse(self.f.force_next)
 
     async def test_a_changing_file_after_a_restart_still_waits(self) -> None:
@@ -1493,7 +1503,9 @@ class RealBisyncRecovery(RecoverySandbox):
             self.assertIn(whole, versions, f"the whole file is in {directory}")
         self.assertEqual(self.state()["conflictCount"], 1, "and the user is told")
 
-    async def save_mid_upload(self, big: Path, *, every_try: bool = False) -> bytes:
+    async def save_mid_upload(
+        self, big: Path, *, every_try: bool = False, again: bool = False
+    ) -> bytes:
         """Edit big, then save it again (atomically, as editors do) while a sync uploads it:
         the copy no longer matches its source. bisync copies it again once it settles, and
         the sync succeeds. Saved again on every try, the sync stops instead."""
@@ -1528,8 +1540,9 @@ class RealBisyncRecovery(RecoverySandbox):
         if every_try:
             self.assertIn("Must run --resync", log)
             # Read from real output as a file saved mid-copy, and nothing else
-            self.assertEqual((self.f.error, self.f.error_kind), ("", "busy"))
-            self.assertEqual(self.f.backoff, CHANGED_RETRY)
+            self.assertEqual(self.f.error_kind, "busy")
+            self.assertEqual(self.f.backoff, CHANGED_RETRY * (2 if again else 1))
+            self.assertEqual(bool(self.f.error), again, "once is not worth showing")
             self.f.retry_at = 0
         else:
             self.assertIn("Bisync successful", log)
@@ -1626,23 +1639,16 @@ class RealBisyncRecovery(RecoverySandbox):
         kept = [p.read_text() for p in paths.backup_dir("a").rglob("0.md")]
         self.assertEqual(kept, ["their first edit\n"], "the local file it replaced")
 
-    async def test_a_copy_that_fails_before_the_sync_is_left_to_bisync(self) -> None:
+    async def test_two_stopped_syncs_in_a_row_make_no_conflict_copy(self) -> None:
+        # The first sync copied it; the second found both sides equal, then stopped too
         (self.local / "0.md").write_text("first edit\n")
         await self.save_mid_upload(self.local / "big.bin", every_try=True)
+        await self.save_mid_upload(self.local / "big.bin", every_try=True, again=True)
         (self.local / "0.md").write_text("second edit\n")
-        rc = self.d.rc
-
-        async def failing_copies(method: str, *args: Any, **kwargs: Any) -> Any:
-            if method == "operations/copyfile":
-                raise RcError("corrupted on transfer: md5 hashes differ", 500)
-            return await rc(method, *args, **kwargs)
-
-        with patch.object(self.d, "rc", failing_copies):
-            await self.sync()
+        await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
-        # Both versions kept, the newer under the name
         self.assert_both_sides("0.md", "second edit\n")
-        self.assert_both_sides("0.conflict1.md", "first edit\n")
+        self.assert_no_conflict_copies()
 
     async def test_cloud_copy_removed_by_a_failed_upload_never_costs_the_file(
         self,
