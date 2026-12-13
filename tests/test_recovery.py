@@ -58,6 +58,10 @@ CHANGED_MID_COPY = (
     "ERROR : Bisync critical error: not deleting files as there were IO errors\n"
     "ERROR : Bisync aborted. Must run --resync to recover."
 )
+UNREADABLE_TOO = CHANGED_MID_COPY.replace(
+    "INFO  : notes/today.md: Copied (new)\n",
+    "INFO  : notes/today.md: Copied (new)\nERROR : a.md: Failed to copy: permission denied\n",
+)
 UNREACHABLE = (
     'Bisync critical error: couldn\'t list files: Propfind "http://cloud/": '
     "dial tcp 127.0.0.1:1: connect: connection refused"
@@ -439,15 +443,34 @@ class FailureTransitions(MockedJobs):
         await self.finish(self.failed_job(UNREACHABLE))
         self.assertEqual(len(list(work.glob("*.lst"))), 2)
 
-    async def test_another_error_beside_a_changed_file_is_handled_as_before(
-        self,
-    ) -> None:
-        # The file that kept changing isn't what stopped this sync: one that can't be read is
+    async def test_an_error_a_retry_fixed_is_not_why_the_sync_stopped(self) -> None:
         await self.start()
         await self.finish(
             self.failed_job(
                 "bisync aborted",
-                "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
+                "ERROR : g.md: Failed to copy: googleapi: Error 503\n"
+                "ERROR : notes/today.md: corrupted on transfer: md5 hashes differ\n"
+                "NOTICE: copy2to1: Received error: googleapi: Error 503 - retrying as "
+                "--resilient is set. Retry 1/3\n"
+                "INFO  : g.md: Copied (new)\n"
+                "ERROR : notes/today.md: corrupted on transfer: md5 hashes differ\n"
+                "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
+                "ERROR : Bisync aborted. Must run --resync to recover.",
+            )
+        )
+        self.assertEqual(self.f.resync_reason, "", "no resync")
+        self.assertEqual((self.f.error, self.f.error_kind), ("", "busy"))
+
+    async def test_another_error_beside_a_changed_file_is_handled_as_before(
+        self,
+    ) -> None:
+        # The file that kept changing isn't what stopped this sync: one that can't be read is,
+        # still failing on bisync's last try
+        await self.start()
+        await self.finish(
+            self.failed_job(
+                "bisync aborted",
+                UNREADABLE_TOO,
             )
         )
         self.assertEqual(self.f.resync_reason, "recover")
@@ -456,7 +479,7 @@ class FailureTransitions(MockedJobs):
         await self.finish(
             self.failed_job(
                 "bisync aborted",
-                "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
+                UNREADABLE_TOO,
             )
         )
         self.assertEqual(self.state()["attentionCode"], "resync_failed")

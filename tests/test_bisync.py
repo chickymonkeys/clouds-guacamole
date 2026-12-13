@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from guac.bisync import (
     Entry,
     changed_under_sync,
+    last_attempt,
     other_sync_error,
     read_listing,
     record_copies,
@@ -99,11 +100,41 @@ class SyncErrors(unittest.TestCase):
             other_sync_error(named),
             "notes/why corrupted on transfer.md: Failed to copy: permission denied",
         )
-        # The job's own error counts as one, prefix or not
+        # Wrapped in the error of the call that failed, in any case
+        self.assertEqual(
+            changed_under_sync(
+                'ERROR : a.md: Failed to copy: Post "https://x/": Can\'t copy - source '
+                "file is being updated (size changed from 1 to 2)"
+            ),
+            "a.md",
+        )
+        wrapped = (
+            'ERROR : Bisync critical error: Post "https://x/": corrupted on transfer'
+        )
+        self.assertEqual(changed_under_sync(wrapped), "")
+        self.assertEqual(other_sync_error(wrapped), "")
+        # The job's own error counts as one, prefix or not        # The job's own error counts as one, prefix or not
         self.assertEqual(
             changed_under_sync("", "Bisync critical error: corrupted on transfer: x"),
             "",
         )
+
+    def test_last_attempt(self) -> None:
+        fixed = (
+            "ERROR : g.md: Failed to copy: googleapi: Error 503\n"
+            "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "NOTICE: copy2to1: Received error: googleapi: Error 503 - retrying as "
+            "--resilient is set. Retry 1/3\n"
+            "INFO  : g.md: Copied (new)\n"
+            "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
+            "ERROR : Bisync aborted. Must run --resync to recover."
+        )
+        last = last_attempt(fixed)
+        self.assertTrue(last.startswith("INFO  : g.md: Copied"))
+        self.assertEqual(other_sync_error(last), "", "the retry fixed g.md")
+        self.assertEqual(changed_under_sync(last), "f.md")
+        self.assertEqual(last_attempt("no retries"), "no retries")
 
     def test_other_error_beside_a_changed_file(self) -> None:
         changed = (
@@ -130,6 +161,15 @@ class Listings(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="gb-")
         self.work = Path(self.tmp.name)
+        self.local = self.work / "local"
+        self.local.mkdir()
+
+    def on_disk(self, name: str, size: int, mtime_ns: int) -> None:
+        (self.local / name).write_bytes(b"x" * size)
+        os.utime(self.local / name, ns=(mtime_ns, mtime_ns))
+
+    def record(self, output: str) -> list[str]:
+        return record_copies(self.work, output, str(self.local))
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -171,6 +211,7 @@ class Listings(unittest.TestCase):
                 line("same", 1),
                 line("up", 1),
                 line("down", 1),
+                line("down, not here", 1),
                 line("both", 1),
                 line("not yet", 1),
                 line("gone", 1),
@@ -179,6 +220,7 @@ class Listings(unittest.TestCase):
                 line("same", 1),
                 line("up", 1),
                 line("down", 1),
+                line("down, not here", 1),
                 line("both", 1),
                 line("not yet", 1),
                 line("gone", 1),
@@ -187,6 +229,7 @@ class Listings(unittest.TestCase):
                 line("same", 1),
                 line("up", 1),
                 line("down", 2, later),
+                line("down, not here", 2, later),
                 line("both", 2, later),
                 line("not yet", 1),
                 line("gone", 1),
@@ -195,20 +238,25 @@ class Listings(unittest.TestCase):
                 line("same", 1),
                 line("up", 2, later),
                 line("down", 1),
+                line("down, not here", 1),
                 line("both", 3, later),
                 line("not yet", 5, later),
                 line("new: a", 4, later),
             ],
         )
+        self.on_disk("down", 2, 1797159900123456789)
+        # "Copied" is also what moving the old one into the backups said: it never came down
+        self.on_disk("down, not here", 1, 1797159600 * 10**9)
         before = (self.work / "x.path1.lst").stat().st_mtime_ns
         output = (
             "2026/12/13 12:05:01 INFO  : up: Copied (replaced existing)\n"
             "2026/12/13 12:05:01 INFO  : new: a: Copied (new)\n"
             "2026/12/13 12:05:01 INFO  : down: Copied (replaced existing)\n"
+            "2026/12/13 12:05:01 INFO  : down, not here: Copied (new)\n"
             "2026/12/13 12:05:01 INFO  : both: Copied (new)\n"
             "2026/12/13 12:05:02 ERROR : big: corrupted on transfer: md5 hashes differ\n"
         )
-        self.assertEqual(record_copies(self.work, output), ["down", "new: a", "up"])
+        self.assertEqual(self.record(output), ["down", "new: a", "up"])
         for side in ("path1", "path2"):
             files = read_listing(self.work / f"x.{side}.lst")
             self.assertEqual(files["up"], Entry(2, 1797159900123456789), side)
@@ -219,8 +267,9 @@ class Listings(unittest.TestCase):
                 files["both"].size, 1, f"{side}: a conflict, left to bisync"
             )
             self.assertIn("gone", files, f"{side}: deletions are left to bisync")
+            self.assertEqual(files["down, not here"].size, 1, side)
         self.assertEqual((self.work / "x.path1.lst").stat().st_mtime_ns, before)
-        self.assertEqual(record_copies(self.work, output), [], "recorded once only")
+        self.assertEqual(self.record(output), [], "recorded once only")
         for side in ("path1", "path2"):
             self.assertEqual(read_listing(self.work / f"x.{side}.lst")["up"].size, 2)
 
@@ -235,10 +284,54 @@ class Listings(unittest.TestCase):
         )
         cloud = (self.work / "x.path1.lst").read_text()
         out = f"INFO  : {nfd}: Copied (replaced existing)\n"
-        self.assertEqual(
-            record_copies(self.work, out), [], "it would add a file that isn't"
-        )
+        self.assertEqual(self.record(out), [], "it would add a file that isn't")
         self.assertEqual((self.work / "x.path1.lst").read_text(), cloud)
+
+    def test_a_name_in_another_case_is_not_recorded(self) -> None:
+        # A cloud that ignores case keeps the file under its own spelling
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
+            cloud=[line("notes.md", 1)],
+            local=[line("Notes.md", 1)],
+            cloud_then=[line("notes.md", 1)],
+            local_then=[line("Notes.md", 2, later)],
+        )
+        out = "INFO  : Notes.md: Copied (replaced existing)\n"
+        self.assertEqual(self.record(out), [])
+
+    def test_two_forms_copied_in_one_sync_are_not_both_recorded(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        nfc, nfd = "caf\u00e9.md", "cafe\u0301.md"
+        self.stopped(
+            cloud=[line("x", 1)],
+            local=[line("x", 1)],
+            cloud_then=[line("x", 1)],
+            local_then=[line("x", 1), line(nfc, 1, later), line(nfd, 2, later)],
+        )
+        out = f"INFO  : {nfc}: Copied (new)\nINFO  : {nfd}: Copied (new)\n"
+        self.assertEqual(len(self.record(out)), 1)
+
+    def test_names_are_read_exactly(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
+            cloud=[line("a.md", 1)],
+            local=[line("a.md", 1), line("a.md ", 1)],
+            cloud_then=[line("a.md", 1)],
+            local_then=[line("a.md", 2, later), line("a.md ", 2, later)],
+        )
+        self.assertEqual(self.record("INFO  : a.md : Copied (new)\n"), ["a.md "])
+
+    def test_nothing_is_recorded_when_a_name_could_pass_for_a_line(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        evil = "x\n2026/01/01 00:00:00 INFO  : notes.md: Copied (new)"
+        self.stopped(
+            cloud=[line("notes.md", 1)],
+            local=[line("notes.md", 1)],
+            cloud_then=[line("notes.md", 1), line(evil, 1, later)],
+            local_then=[line("notes.md", 2, later)],
+        )
+        out = f"INFO  : {evil}: Copied (new)\n"
+        self.assertEqual(self.record(out), [])
 
     def test_lines_it_cannot_read_are_kept(self) -> None:
         later = "2026-12-13T12:05:00.123456789+0100"
@@ -248,7 +341,7 @@ class Listings(unittest.TestCase):
             cloud_then=[line("up", 1)],
             local_then=[line("up", 2, later)],
         )
-        self.assertEqual(record_copies(self.work, "INFO  : up: Copied (new)\n"), ["up"])
+        self.assertEqual(self.record("INFO  : up: Copied (new)\n"), ["up"])
         self.assertIn("an odd line\n", (self.work / "x.path1.lst").read_text())
 
     def test_nothing_to_record(self) -> None:
@@ -259,18 +352,14 @@ class Listings(unittest.TestCase):
             local_then=[line("up", 2)],
         )
         copied = "INFO  : up: Copied (new)\n"
-        self.assertEqual(
-            record_copies(self.work, "ERROR : up: corrupted on transfer"), []
-        )
+        self.assertEqual(self.record("ERROR : up: corrupted on transfer"), [])
         for p in self.work.glob("*.lst-new"):
             t = time.time() - 120
             os.utime(p, (t, t))
-        self.assertEqual(
-            record_copies(self.work, copied), [], "older than the listings"
-        )
+        self.assertEqual(self.record(copied), [], "older than the listings")
         for p in self.work.glob("*.lst-new"):
             p.unlink()
-        self.assertEqual(record_copies(self.work, copied), [])
+        self.assertEqual(self.record(copied), [])
 
 
 class ListingRestore(unittest.TestCase):
