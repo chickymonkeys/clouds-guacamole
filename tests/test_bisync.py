@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from guac.bisync import (
     Entry,
     changed_under_sync,
-    last_attempt,
+    drop_retried,
     other_sync_error,
     read_listing,
     record_copies,
@@ -26,6 +26,7 @@ HEADER = "# bisync listing v1 from 2026-12-13T12:00:00.000000000+0100\n"
 
 def line(name: str, size: int, when: str = "2026-12-13T12:00:00.000000000+0100") -> str:
     quoted = '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    quoted = quoted.replace("\n", "\\n").replace("\r", "\\r")  # as Go's %q does
     return f"- {size:8d} - - {when} {quoted}\n"
 
 
@@ -113,13 +114,39 @@ class SyncErrors(unittest.TestCase):
         )
         self.assertEqual(changed_under_sync(wrapped), "")
         self.assertEqual(other_sync_error(wrapped), "")
+        # Google Drive's, as it came
+        self.assertEqual(
+            changed_under_sync(
+                'ERROR : 02 Areas/a - b.md: Failed to copy: Post "https://x/?a=1&b=2": '
+                "googleapi: Copy failed: can't copy - source file is being updated (size "
+                "changed from 58057 to 58067)"
+            ),
+            "02 Areas/a - b.md",
+        )
+        # Here a name holds the words, and goes on after them
+        for quoted in (
+            (
+                "ERROR : Bisync critical error: failed to rename Inbox: corrupted on "
+                "transfer.md: permission denied"
+            ),
+            "ERROR : a.md: Failed to copy: rename b: corrupted on transfer.md: denied",
+        ):
+            self.assertIsNone(changed_under_sync(quoted), quoted)
+            self.assertTrue(other_sync_error(quoted), quoted)
+        # A name may start like bisync's own lines, in any case but theirs
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : bisync notes.md: corrupted on transfer: md5 hashes differ"
+            ),
+            "bisync notes.md",
+        )
         # The job's own error counts as one, prefix or not        # The job's own error counts as one, prefix or not
         self.assertEqual(
             changed_under_sync("", "Bisync critical error: corrupted on transfer: x"),
             "",
         )
 
-    def test_last_attempt(self) -> None:
+    def test_drop_retried(self) -> None:
         fixed = (
             "ERROR : g.md: Failed to copy: googleapi: Error 503\n"
             "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
@@ -130,11 +157,49 @@ class SyncErrors(unittest.TestCase):
             "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
             "ERROR : Bisync aborted. Must run --resync to recover."
         )
-        last = last_attempt(fixed)
+        last = drop_retried(fixed)
         self.assertTrue(last.startswith("INFO  : g.md: Copied"))
         self.assertEqual(other_sync_error(last), "", "the retry fixed g.md")
         self.assertEqual(changed_under_sync(last), "f.md")
-        self.assertEqual(last_attempt("no retries"), "no retries")
+        self.assertEqual(drop_retried("no retries"), "no retries")
+
+    def test_only_the_tries_bisync_made_again_are_dropped(self) -> None:
+        # As rclone prints them: listing isn't retried, and each queue starts with its line
+        out = (
+            "2026/12/13 13:14:05 ERROR : sub: error reading source directory: permission denied\n"
+            "2026/12/13 13:14:07 INFO  : - Path2             Do queued copies to"
+            "                         - Path1\n"
+            "2026/12/13 13:14:08 ERROR : g.md: Failed to copy: googleapi: Error 503\n"
+            "2026/12/13 13:14:08 NOTICE: copy2to1: Received error: googleapi: Error 503 - "
+            "retrying as --resilient is set. Retry 1/3\n"
+            "2026/12/13 13:14:13 INFO  : g.md: Copied (new)\n"
+            "2026/12/13 13:14:13 INFO  : - Path1             Do queued copies to"
+            "                         - Path2\n"
+            "2026/12/13 13:14:14 ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:14:14 NOTICE: copy1to2: Received error: corrupted on transfer: "
+            "md5 hashes differ - retrying as --resilient is set. Retry 1/3\n"
+            "2026/12/13 13:14:19 ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:14:19 ERROR : Bisync critical error: corrupted on transfer\n"
+        )
+        last = drop_retried(out)
+        self.assertEqual(
+            other_sync_error(last),
+            "sub: error reading source directory: permission denied",
+        )
+        self.assertNotIn("g.md: Failed", last)
+        self.assertIn("g.md: Copied", last)
+        self.assertEqual(changed_under_sync(last), "f.md")
+        # Only bisync's own line marks a retry: a file name can say anything
+        named = (
+            "ERROR : a.md: Failed to copy: permission denied\n"
+            "INFO  : why retrying as --resilient is set.md: Copied (new)\n"
+            "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+        )
+        self.assertEqual(drop_retried(named), named)
+        self.assertEqual(
+            other_sync_error(drop_retried(named)),
+            "a.md: Failed to copy: permission denied",
+        )
 
     def test_other_error_beside_a_changed_file(self) -> None:
         changed = (
@@ -161,15 +226,9 @@ class Listings(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="gb-")
         self.work = Path(self.tmp.name)
-        self.local = self.work / "local"
-        self.local.mkdir()
-
-    def on_disk(self, name: str, size: int, mtime_ns: int) -> None:
-        (self.local / name).write_bytes(b"x" * size)
-        os.utime(self.local / name, ns=(mtime_ns, mtime_ns))
 
     def record(self, output: str) -> list[str]:
-        return record_copies(self.work, output, str(self.local))
+        return record_copies(self.work, output)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -212,6 +271,7 @@ class Listings(unittest.TestCase):
                 line("up", 1),
                 line("down", 1),
                 line("down, not here", 1),
+                line("down, other disk", 1),
                 line("both", 1),
                 line("not yet", 1),
                 line("gone", 1),
@@ -221,6 +281,7 @@ class Listings(unittest.TestCase):
                 line("up", 1),
                 line("down", 1),
                 line("down, not here", 1),
+                line("down, other disk", 1),
                 line("both", 1),
                 line("not yet", 1),
                 line("gone", 1),
@@ -230,6 +291,7 @@ class Listings(unittest.TestCase):
                 line("up", 1),
                 line("down", 2, later),
                 line("down, not here", 2, later),
+                line("down, other disk", 2, later),
                 line("both", 2, later),
                 line("not yet", 1),
                 line("gone", 1),
@@ -239,24 +301,31 @@ class Listings(unittest.TestCase):
                 line("up", 2, later),
                 line("down", 1),
                 line("down, not here", 1),
+                line("down, other disk", 1),
                 line("both", 3, later),
                 line("not yet", 5, later),
                 line("new: a", 4, later),
             ],
         )
-        self.on_disk("down", 2, 1797159900123456789)
-        # "Copied" is also what moving the old one into the backups said: it never came down
-        self.on_disk("down, not here", 1, 1797159600 * 10**9)
         before = (self.work / "x.path1.lst").stat().st_mtime_ns
+        # As rclone prints them. Moving the local file a download replaces into the backups:
+        # "Moved", or "Copied" then "Deleted" across filesystems, the download's "Copied" after
         output = (
             "2026/12/13 12:05:01 INFO  : up: Copied (replaced existing)\n"
             "2026/12/13 12:05:01 INFO  : new: a: Copied (new)\n"
-            "2026/12/13 12:05:01 INFO  : down: Copied (replaced existing)\n"
+            "2026/12/13 12:05:01 INFO  : down: Moved (server-side)\n"
+            "2026/12/13 12:05:01 INFO  : down: Copied (new)\n"
+            "2026/12/13 12:05:01 INFO  : down, other disk: Copied (new)\n"
+            "2026/12/13 12:05:01 INFO  : down, other disk: Deleted\n"
+            "2026/12/13 12:05:01 INFO  : down, other disk: Copied (new)\n"
             "2026/12/13 12:05:01 INFO  : down, not here: Copied (new)\n"
+            "2026/12/13 12:05:01 INFO  : down, not here: Deleted\n"
             "2026/12/13 12:05:01 INFO  : both: Copied (new)\n"
             "2026/12/13 12:05:02 ERROR : big: corrupted on transfer: md5 hashes differ\n"
         )
-        self.assertEqual(self.record(output), ["down", "new: a", "up"])
+        self.assertEqual(
+            self.record(output), ["down", "down, other disk", "new: a", "up"]
+        )
         for side in ("path1", "path2"):
             files = read_listing(self.work / f"x.{side}.lst")
             self.assertEqual(files["up"], Entry(2, 1797159900123456789), side)
@@ -267,7 +336,10 @@ class Listings(unittest.TestCase):
                 files["both"].size, 1, f"{side}: a conflict, left to bisync"
             )
             self.assertIn("gone", files, f"{side}: deletions are left to bisync")
-            self.assertEqual(files["down, not here"].size, 1, side)
+            self.assertEqual(files["down, other disk"].size, 2, side)
+            self.assertEqual(
+                files["down, not here"].size, 1, f"{side}: only moved to the backups"
+            )
         self.assertEqual((self.work / "x.path1.lst").stat().st_mtime_ns, before)
         self.assertEqual(self.record(output), [], "recorded once only")
         for side in ("path1", "path2"):
@@ -320,6 +392,31 @@ class Listings(unittest.TestCase):
             local_then=[line("a.md", 2, later), line("a.md ", 2, later)],
         )
         self.assertEqual(self.record("INFO  : a.md : Copied (new)\n"), ["a.md "])
+
+    def test_a_backslash_is_not_a_line_break(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
+            cloud=[line("C:\\new.txt", 1), line("up", 1)],
+            local=[line("C:\\new.txt", 1), line("up", 1)],
+            cloud_then=[line("C:\\new.txt", 1), line("up", 1)],
+            local_then=[line("C:\\new.txt", 1), line("up", 2, later)],
+        )
+        self.assertEqual(self.record("INFO  : up: Copied (new)\n"), ["up"])
+
+    def test_names_differing_only_in_case_both_there(self) -> None:
+        # Linux and Google Drive keep both: either one is recorded, in any order
+        later = "2026-12-13T12:05:00.123456789+0100"
+        names = ["README.md", "readme.md"]
+        for up in names:
+            with self.subTest(copied=up):
+                self.stopped(
+                    cloud=[line(n, 1) for n in names],
+                    local=[line(n, 1) for n in names],
+                    cloud_then=[line(n, 1) for n in names],
+                    local_then=[line(n, 2 if n == up else 1, later) for n in names],
+                )
+                out = f"INFO  : {up}: Copied (replaced existing)\n"
+                self.assertEqual(self.record(out), [up])
 
     def test_nothing_is_recorded_when_a_name_could_pass_for_a_line(self) -> None:
         later = "2026-12-13T12:05:00.123456789+0100"

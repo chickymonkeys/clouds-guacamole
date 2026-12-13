@@ -484,6 +484,21 @@ class FailureTransitions(MockedJobs):
         )
         self.assertEqual(self.state()["attentionCode"], "resync_failed")
 
+    async def test_an_error_before_a_retry_that_only_repeats_the_consequence(
+        self,
+    ) -> None:
+        # Through rc before the stats group fix, every retry says only "not deleting files":
+        # then the earlier tries are all there is to go by, the unreadable file included
+        await self.start()
+        await self.finish(
+            self.failed_job(
+                "bisync aborted",
+                "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
+            )
+        )
+        self.assertEqual(self.f.resync_reason, "recover")
+        self.assertNotEqual(self.f.error_kind, "busy")
+
     async def test_a_forced_sync_meeting_a_changed_file_is_retried_forced(self) -> None:
         self.f.initialized = True
         self.d._folder_attention(self.f, "safety", "Check both copies")
@@ -1684,6 +1699,19 @@ class RealBisyncRecovery(RecoverySandbox):
         self.assert_no_conflict_copies()
         kept = [p.read_text() for p in paths.backup_dir("a").rglob("0.md")]
         self.assertEqual(kept, ["their first edit\n"], "the local file it replaced")
+
+    async def test_a_file_brought_down_before_the_stop_and_saved_here_makes_no_conflict(
+        self,
+    ) -> None:
+        # Its local copy moved into the backups ("Moved"), the download "Copied" after it
+        (self.cloud / "0.md").write_text("their edit\n")
+        await self.save_mid_upload(self.cloud / "big.bin", every_try=True)
+        self.assertEqual((self.local / "0.md").read_text(), "their edit\n")
+        (self.local / "0.md").write_text("my edit on theirs\n")
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assert_both_sides("0.md", "my edit on theirs\n")
+        self.assert_no_conflict_copies()
 
     async def test_two_stopped_syncs_in_a_row_make_no_conflict_copy(self) -> None:
         # The first sync copied it; the second found both sides equal, then stopped too

@@ -9,21 +9,29 @@ A sync that aborts renames the listings to *.lst-err, so the next one can't run 
 import os
 import re
 import unicodedata
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
 # The log level opens the line, after the date and time if any: a file name can say anything
 _ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
-_CHANGED = r"(?:corrupted on transfer|can't copy - source file is being updated)"
+# Each ends there, or goes on with ": " or " (": in a file name, the same words may go on
+_CHANGED = (
+    r"(?:corrupted on transfer|can't copy - source file is being updated)(?=$|:| \()"
+)
 # Where rclone puts these: after the file's name (which may hold ": " itself), or as the cause
-# bisync gives for aborting. Never just anywhere: a name can hold the same words
-# (rclone may wrap the cause in the error of the call that failed: "Post ...: can't copy")
+# bisync gives for aborting. Never just anywhere: a name can hold the same words. rclone may
+# wrap them in the errors of the calls that failed, words only and a quoted URL:
+# 'Post "https://…": googleapi: Copy failed: '
+_CALL = r'(?:[\w ]+(?: "[^"]*")?: )*'
 _CHANGED_FILE_RE = re.compile(
-    rf"^(?!Bisync )(\S.*?): (?:Failed to copy: (?:.*?: )?)?{_CHANGED}", re.IGNORECASE
+    rf"^(?-i:(?!Bisync critical error: ))(\S(?:(?!: Failed to copy: ).)*?): "
+    rf"(?:Failed to copy: {_CALL})?{_CHANGED}",
+    re.IGNORECASE,
 )
 _CHANGED_CAUSE_RE = re.compile(
-    rf"^Bisync critical error: (?:.*?: )?{_CHANGED}", re.IGNORECASE
+    rf"^Bisync critical error: {_CALL}{_CHANGED}", re.IGNORECASE
 )
 _IO_ERRORS_RE = re.compile(
     r"(?:^|: )not deleting (?:files|directories) as there were IO errors$"
@@ -31,17 +39,36 @@ _IO_ERRORS_RE = re.compile(
 _PARTIAL_SUFFIX_RE = re.compile(r"\.[0-9a-f]{8}\.partial$")
 
 
-_RETRY_MARK = "retrying as --resilient is set"
+# bisync's own lines, whole: a copy queue starting, and one of its tries failing before the next
+_QUEUE_RE = re.compile(
+    r"^[\d/:. ]*INFO\s*: - Path[12] +Do queued copies to +- Path[12]$"
+)
+_RETRY_RE = re.compile(
+    r"^[\d/:. ]*NOTICE\s*: copy[12]to[12]: Received error: .* - retrying as "
+    r"--resilient is set\. Retry \d+/\d+$"
+)
 
 
-def last_attempt(text: str) -> str:
-    """The output of a sync from its last try at its copies on: bisync tries them all again,
-    so an error from an earlier try that isn't there any more was fixed by a retry."""
-    i = text.rfind(_RETRY_MARK)
-    if i < 0:
-        return text
-    j = text.find("\n", i)
-    return "" if j < 0 else text[j + 1 :]
+def drop_retried(text: str) -> str:
+    """A sync's output without the tries at its copies that bisync made again: an error such a
+    try met was fixed by the next, or met again there. Everything else stays, errors from
+    listing the files included: bisync doesn't retry those.
+
+    A try runs from its queue's start, or from the try before it, to the line saying it is
+    tried again. Should that start be missing, everything before the line goes: an error
+    hidden that way comes back on the next sync, which lists the files again."""
+    kept: list[str] = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        if _RETRY_RE.match(bare):
+            del kept[start:]
+            start = len(kept)
+            continue
+        kept.append(line)
+        if _QUEUE_RE.match(bare):
+            start = len(kept)
+    return "".join(kept)
 
 
 def sync_errors(text: str, err: str = "") -> list[str]:
@@ -239,6 +266,9 @@ def read_listing(path: Path) -> dict[str, Entry]:
 
 # rclone's own spacing: the name starts after exactly ": ", and may end in spaces
 _COPIED_RE = re.compile(r"^[\d/:. ]*INFO +: (.+): Copied \([^)]*\)$", re.MULTILINE)
+_DELETED_RE = re.compile(r"^[\d/:. ]*INFO +: (.+): Deleted$", re.MULTILINE)
+# A line break in a name as Go quotes it: \n or \r after an even run of backslashes
+_LINE_BREAK_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[nr]")
 
 
 def _line(q: str, entry_line: str) -> str:
@@ -249,7 +279,7 @@ def _line(q: str, entry_line: str) -> str:
     return f"- {int(m.group(2)):8d} - - {m.group(5)}.{m.group(6)}{m.group(7)} {q}"
 
 
-def record_copies(workdir: Path, output: str, local: str) -> list[str]:
+def record_copies(workdir: Path, output: str) -> list[str]:
     """Write into the listings what a sync that stopped had already copied, as bisync would
     have done had it finished. What it recorded, by name.
 
@@ -260,10 +290,12 @@ def record_copies(workdir: Path, output: str, local: str) -> list[str]:
     file meanwhile) is still a conflict, as it should be.
 
     A file counts as copied when the stopped sync had it to copy (changed on one side only,
-    from its own listings: the *.lst-new it leaves behind) and its output says "Copied". A
-    download is also checked on disk (local is this device's side): "Copied" is also what
-    moving the file it replaces into the backups says, across filesystems. The version
-    recorded on both sides is the one the sync listed then on the side it copied from.
+    from its own listings: the *.lst-new it leaves behind) and its output says "Copied" more
+    often than "Deleted". Moving the file a download replaces into the backups says "Moved",
+    or across filesystems "Copied" then "Deleted": the download's own "Copied" comes after.
+    The version recorded on both sides is the one the sync listed then on the side it copied
+    from. Nothing here reads the synced folder, which may sit on a mount that stopped
+    answering.
     """
     current, began = _pairs(workdir, ".lst"), _pairs(workdir, ".lst-new")
     names = set(current) & set(began)
@@ -275,25 +307,26 @@ def record_copies(workdir: Path, output: str, local: str) -> list[str]:
         l1_path.stat().st_mtime, l2_path.stat().st_mtime
     ):
         return []  # left over from before the last sync that finished
-    copied = {m.group(1) for m in _COPIED_RE.finditer(output)}
-    if not copied:
+    copied = Counter(m.group(1) for m in _COPIED_RE.finditer(output))
+    copied.subtract(m.group(1) for m in _DELETED_RE.finditer(output))
+    if not +copied:
         return []
     l1, l2, n1, n2 = (_read(p) for p in (l1_path, l2_path, n1_path, n2_path))
-    if any("\\n" in q or "\\r" in q for q in (*n1.lines, *n2.lines)):
+    if any(_LINE_BREAK_RE.search(q) for q in (*n1.lines, *n2.lines)):
         return []  # a name holding a line break could pass for a line of the output
-    forms: dict[int, dict[str, str]] = {}
+    forms: dict[int, dict[str, set[str]]] = {}
 
     def other_form(listings: tuple[_Listing, ...], q: str) -> bool:
         """Whether one side holds this file under a name of another Unicode form or case
-        (NFD on disk and NFC in the cloud, or a cloud that ignores case): recorded under
-        this one, it would be a file that isn't there."""
+        (NFD on disk and NFC in the cloud, or a cloud that ignores case), and not under this
+        one: recorded under this one, it would be a file that isn't there."""
         key = id(listings[0])
         if key not in forms:
-            forms[key] = {
-                _fold(_go_unquote(k)): k for listing in listings for k in listing.lines
-            }
-        found = forms[key].setdefault(_fold(_go_unquote(q)), q)
-        return found != q
+            forms[key] = {}
+            for k in (k for listing in listings for k in listing.lines):
+                forms[key].setdefault(_fold(_go_unquote(k)), set()).add(k)
+        held = forms[key].setdefault(_fold(_go_unquote(q)), {q})
+        return q not in held
 
     done = []
     for q in sorted(set(n1.lines) | set(n2.lines)):
@@ -301,23 +334,15 @@ def record_copies(workdir: Path, output: str, local: str) -> list[str]:
             name = _go_unquote(q)
         except (ValueError, IndexError):
             continue
-        if name not in copied:
+        if copied[name] <= 0:
             continue
         now1, now2 = _entry(n1.lines.get(q)), _entry(n2.lines.get(q))
         cloud_changed = now1 != _entry(l1.lines.get(q))
         local_changed = now2 != _entry(l2.lines.get(q))
         if cloud_changed == local_changed:
             continue  # unchanged, or a conflict already
-        then = now1 if cloud_changed else now2
-        if then is None:
+        if (now1 if cloud_changed else now2) is None:
             continue  # a deletion, or a directory
-        if cloud_changed:
-            try:
-                st = os.stat(os.path.join(local, name))
-            except OSError:
-                continue
-            if st.st_size != then.size or abs(st.st_mtime_ns - then.mtime_ns) > 10**6:
-                continue  # not the version downloaded
         if other_form((l2, n2) if cloud_changed else (l1, n1), q):
             continue
         line = _line(q, (n1 if cloud_changed else n2).lines[q])

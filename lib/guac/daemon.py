@@ -1734,14 +1734,16 @@ class Daemon:
             blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
             transient = _transient_failure(blob)
             # The whole output: the cause often comes long before the critical line
-            # What bisync's last try left: an error a retry fixed isn't why it stopped
-            last = bisync.last_attempt(text)
+            # Without the tries bisync made again: an error a retry fixed isn't why it stopped
+            last = bisync.drop_retried(text)
             changed = bisync.changed_under_sync(last, err)
             other = bisync.other_sync_error(last, err)
             if changed is None and not other:
                 # A last try that only repeats the consequence ("not deleting files as there
-                # were IO errors": bisync's retries through rc before the stats group fix)
+                # were IO errors": bisync's retries through rc before the stats group fix).
+                # Then the earlier tries are all there is to go by, for either kind of error
                 changed = bisync.changed_under_sync(text, err)
+                other = bisync.other_sync_error(text, err)
             # The file changing is the cause only when nothing else failed too
             if other:
                 changed = None
@@ -1919,8 +1921,7 @@ class Daemon:
         try:
             if bisync.restore_listings(workdir):
                 log.info("sync %s: the next one carries on from where it began", f.id)
-            local = str(paths.link_dir() / f.id)
-            if copied := bisync.record_copies(workdir, output, local):
+            if copied := bisync.record_copies(workdir, output):
                 log.info(
                     "sync %s: recorded %d file(s) it had copied", f.id, len(copied)
                 )
