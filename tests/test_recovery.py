@@ -613,6 +613,14 @@ class SyncHandling(SchedulerJobs):
         started = await self.scheduler_pass()
         started.assert_awaited_once_with(self.f)
 
+    async def test_sync_now_does_not_wait_for_edits_to_settle(self) -> None:
+        self.f.next_due = time.time() + 3600
+        self.d._mark_folder_dirty(self.f, time.time())
+        self.assertFalse(self.d._folder_due(self.f, time.time()), "it would by itself")
+        await self.d.cmd_sync_now({"id": "a"})
+        started = await self.scheduler_pass()
+        started.assert_awaited_once_with(self.f)
+
     async def test_no_route_retries_rarely_until_it_comes_back(self) -> None:
         self.d.online = False
         await self.lose_network()
@@ -651,22 +659,41 @@ class SyncHandling(SchedulerJobs):
 
     async def test_a_file_that_keeps_changing_waits_and_says_so(self) -> None:
         delays = []
-        for _ in range(7):
+        for _ in range(6):
             await self.start()
             await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
             delays.append(self.f.backoff)
-        self.assertEqual(delays, [10, 20, 40, 80, 160, 300, 300])
+        self.assertEqual(delays, [10, 20, 40, 80, 160, 300])
         self.assertEqual(self.state()["state"], "waiting")
         self.assertEqual(self.state()["errorKind"], "busy")
         self.assertIn("notes/today.md", self.f.error)
         summary = self.d.build_state()["summary"]
         self.assertEqual(summary["attention"], 0, "nothing here needs the user")
         self.assertEqual(summary["waitingNetwork"], 0, "the network is fine")
+        # Still failing at the longest wait: never quiet, or the cloud changes the file
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(self.f.backoff, 300)
+        self.assertEqual(self.state()["state"], "error")
+        self.assertEqual(self.state()["errorKind"], "changing")
+        self.assertIn("notes/today.md", self.f.error)
+        self.assertEqual(self.d.build_state()["summary"]["attention"], 1)
+        self.assertFalse(self.f.attention, "still retried, never stopped")
         self.f.retry_at = 0
         await self.start()
         await self.finish({"success": True})
         self.assertEqual((self.f.backoff, self.f.error), (0, ""))
         self.assertEqual(self.state()["state"], "synced")
+
+    async def test_a_long_network_wait_does_not_count_as_files_changing(self) -> None:
+        self.d.online = False
+        await self.lose_network()
+        self.assertEqual(self.f.backoff, 600)
+        self.f.retry_at = 0
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(self.f.backoff, CHANGED_RETRY)
+        self.assertEqual((self.f.error, self.state()["state"]), ("", "synced"))
 
     async def test_edits_stay_waiting_when_one_changed_mid_copy(self) -> None:
         self.d._mark_folder_dirty(self.f, time.time())
@@ -674,6 +701,17 @@ class SyncHandling(SchedulerJobs):
         await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
         self.assertTrue(self.state()["localChanges"], "they did not all get there")
         self.assertEqual(self.state()["state"], "changes")
+
+    async def test_the_retry_waits_for_edits_to_settle(self) -> None:
+        self.d._mark_folder_dirty(self.f, time.time())
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        due = self.f.retry_at
+        self.assertTrue(self.d._folder_due(self.f, due + 1), "nothing new since")
+        self.d._mark_folder_dirty(self.f, due)  # still typing when it falls due
+        self.assertFalse(self.d._folder_due(self.f, due + 1))
+        self.assertEqual(self.d._folder_due_at(self.f, due + 1), due + DEBOUNCE)
+        self.assertTrue(self.d._folder_due(self.f, due + DEBOUNCE))
 
     async def test_a_pending_resync_waits_for_edits_to_settle(self) -> None:
         now = time.time()
@@ -1353,16 +1391,14 @@ class RealBisyncRecovery(RecoverySandbox):
             self.assertIn(whole, versions, f"the whole file is in {directory}")
         self.assertEqual(self.state()["conflictCount"], 1, "and the user is told")
 
-    async def test_file_saved_again_mid_upload_needs_no_resync(self) -> None:
-        # An editor's atomic save while rclone uploads the file: the copy no longer matches
-        # its source, and bisync aborts asking for a resync. Right after a resync, so bisync
-        # has no listing backup of its own to recover from
+    async def save_mid_upload(self, big: Path) -> bytes:
+        """Edit big, then save it again (atomically, as editors do) while a sync uploads it:
+        the copy no longer matches its source, and bisync aborts asking for a resync."""
         launch = self.d._launch_rcd
 
         async def throttled(sock: Path, rcc: Any, extra: list[str]) -> Any:
             return await launch(sock, rcc, [*extra, "--bwlimit=256K"])
 
-        big = self.local / "big.bin"
         big.write_bytes(os.urandom(1 << 20))
         saved = os.urandom(1 << 20)
         replaced = False
@@ -1371,9 +1407,9 @@ class RealBisyncRecovery(RecoverySandbox):
             deadline = time.monotonic() + 40
             while self.f.job_id and time.monotonic() < deadline:
                 await self.d._poll_job(self.f)
-                if not replaced and "big.bin" in self.f.moving:
-                    (self.local / "big.bin.tmp").write_bytes(saved)
-                    os.replace(self.local / "big.bin.tmp", big)
+                if not replaced and big.name in self.f.moving:
+                    (big.parent / f"{big.name}.tmp").write_bytes(saved)
+                    os.replace(big.parent / f"{big.name}.tmp", big)
                     replaced = True
                 await asyncio.sleep(0.05)
         self.assertTrue(replaced, "the upload was never seen under way")
@@ -1381,15 +1417,61 @@ class RealBisyncRecovery(RecoverySandbox):
         log = paths.rclone_log().read_text()
         self.assertIn("corrupted on transfer", log)
         self.assertIn("Must run --resync", log)
+        self.assertNotIn("retrying as --resilient is set", log, "no futile retries")
         self.assertEqual(self.f.resync_reason, "")
         self.assertFalse(self.f.attention)
         self.f.retry_at = 0
+        return saved
+
+    def assert_no_conflict_copies(self) -> None:
+        self.assertEqual(self.state()["conflictCount"], 0, self.state()["conflicts"])
+        for directory in (self.local, self.cloud):
+            self.assertEqual(list(directory.glob("*conflict*")), [], directory)
+
+    async def test_file_saved_again_mid_upload_needs_no_resync(self) -> None:
+        # Right after a resync, so bisync has no listing backup of its own to recover from
+        big = self.local / "big.bin"
+        saved = await self.save_mid_upload(big)
         await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
         self.assertFalse(self.f.run_resync, "an ordinary sync is all it takes")
         self.assertIn("Reverting to prior backup", paths.rclone_log().read_text())
         self.assertEqual((self.cloud / "big.bin").read_bytes(), saved)
         self.assertEqual(big.read_bytes(), saved)
+        self.assert_no_conflict_copies()
+
+    async def test_saving_on_after_a_failed_upload_makes_no_conflict_copy(self) -> None:
+        # Typing goes on: by the retry, the file has been saved yet again
+        big = self.local / "big.bin"
+        await self.save_mid_upload(big)
+        latest = os.urandom(1 << 20)
+        big.write_bytes(latest)
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assertEqual((self.cloud / "big.bin").read_bytes(), latest)
+        self.assertEqual(big.read_bytes(), latest)
+        self.assert_no_conflict_copies()
+
+    async def test_cloud_copy_removed_by_a_failed_upload_never_costs_the_file(
+        self,
+    ) -> None:
+        # Google Drive removes the file itself when its new copy fails the check ("Removing
+        # failed copy"), so the cloud side looks deleted while the local side changed
+        big = self.local / "big.bin"
+        big.write_bytes(os.urandom(1 << 20))
+        await self.sync()
+        await self.sync()  # now in the listings and in their backup
+        self.assertTrue((self.cloud / "big.bin").exists())
+        await self.save_mid_upload(big)
+        (self.cloud / "big.bin").unlink(missing_ok=True)
+        latest = os.urandom(1 << 20)
+        big.write_bytes(latest)
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assertFalse(self.f.run_resync)
+        self.assertEqual(big.read_bytes(), latest, "the local file is never lost")
+        self.assertEqual((self.cloud / "big.bin").read_bytes(), latest)
+        self.assert_no_conflict_copies()
 
     async def test_repeated_missing_listings_stop_and_offer_resync(self) -> None:
         for attempt in range(2):

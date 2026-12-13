@@ -466,10 +466,9 @@ def _changed_under_sync(text: str) -> str | None:
     rclone checks each copy against its source once written, so a file saved meanwhile (an
     editor's autosave, a plugin storing its settings) fails as "corrupted on transfer", or as
     "source file is being updated" when caught while still being read. Nothing is broken, but
-    bisync aborts and asks for a resync. Through rc its --resilient retries can't help: they
-    reset rclone's global error count, while an rc job counts errors in its own stats group.
-    So every retry fails with "not deleting files as there were IO errors", which is often all
-    the critical line says, and the cause is only in the output before it.
+    bisync aborts and asks for a resync. With bisync's in-run retries on (they are off: see
+    _start_sync) each one fails with "not deleting files as there were IO errors", which is
+    then all the critical line says: the cause is only in the output before it.
     """
     low = text.lower()
     if "corrupted on transfer" not in low and "source file is being updated" not in low:
@@ -1455,31 +1454,26 @@ class Daemon:
             return False
         if not f.initialized or f.force_next:
             return True
-        settled = not f.dirty_since or (
-            now - f.last_event >= DEBOUNCE or now - f.dirty_since >= MAX_DIRTY_WAIT
-        )
-        if f.resync_reason:
-            # Waits for local edits to settle like any sync: one saved mid-copy would fail it
-            return settled
-        if f.dirty_since and settled:
-            return True
+        if f.resync_reason or f.dirty_since:
+            # Local edits coming in hold back any sync, even one that fell due or is a retry,
+            # until they settle (MAX_DIRTY_WAIT at most): a file saved mid-copy would fail it
+            return not f.dirty_since or (
+                now - f.last_event >= DEBOUNCE or now - f.dirty_since >= MAX_DIRTY_WAIT
+            )
         return now >= f.next_due
 
     def _folder_due_at(self, f: Folder, now: float) -> float:
         """When _folder_due turns true for f if nothing else changes (inf: not by itself)."""
         if self._folder_blocked(f) or f.remote not in self.remotes:
             return float("inf")
-        settled_at = (
-            min(f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
-            if f.dirty_since
-            else now
-        )
         if not f.initialized or f.force_next:
             at = now
+        elif f.dirty_since:
+            at = min(f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
         elif f.resync_reason:
-            at = settled_at
+            at = now
         else:
-            at = min(f.next_due, settled_at) if f.dirty_since else f.next_due
+            at = f.next_due
         return max(at, f.retry_at)
 
     def _scheduler_sleep(self, now: float) -> float:
@@ -1581,8 +1575,17 @@ class Daemon:
             "backupDir2": str(paths.backup_dir(f.id) / time.strftime("%Y-%m-%d")),
             "_async": True,
             "_group": f"guac/{f.id}",
-            # notes.conflict1.md rather than notes.md.conflict1, so it still opens in the right app
-            "_config": {"SuffixKeepExtension": True},
+            "_config": {
+                # notes.conflict1.md rather than notes.md.conflict1, so it still opens in the
+                # right app
+                "SuffixKeepExtension": True,
+                # No --resilient retries within a sync. Through rc they can't succeed: they reset
+                # rclone's global error count, but an rc job counts errors in its own stats group
+                # (rclone 1.76). Each still copies files, so one for a file being saved leaves
+                # an older version in the cloud, and the next save makes it a conflict copy.
+                # The daemon retries the whole sync instead.
+                "Retries": 1,
+            },
         }
         if not f.initialized or f.resync_reason:
             params["resync"] = True
@@ -1847,22 +1850,34 @@ class Daemon:
                             log.warning(
                                 "sync %s: could not keep a listing backup: %s", f.id, e
                             )
-                    f.backoff = min(
-                        max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
+                    # Counted by its own kind: a backoff left by a network outage isn't a streak
+                    streak = f.error_kind in ("busy", "changing")
+                    stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
+                    f.backoff = (
+                        min(f.backoff * 2, CHANGED_MAX_BACKOFF)
+                        if streak
+                        else CHANGED_RETRY
                     )
                     f.retry_at = now + f.backoff
-                    if f.backoff > CHANGED_RETRY:
-                        # Once is an edit landing mid-upload; every time is worth saying
-                        name = (
-                            f" ({util.neutralize_controls(changed)})" if changed else ""
+                    name = f" ({util.neutralize_controls(changed)})" if changed else ""
+                    if stuck:
+                        # Still at the longest wait, some ten minutes on: a file never quiet, or
+                        # a cloud that changes what it stores. Waiting won't fix either
+                        f.error = (
+                            f"A file never matches its copy in the cloud{name}: it keeps "
+                            "changing, or the cloud changes it on upload. "
+                            "Retrying every 5 minutes."
                         )
+                        f.error_kind = "changing"
+                    elif streak:
                         f.error = (
                             f"A file keeps changing while it syncs{name}. "
                             "Trying again once it settles."
                         )
                         f.error_kind = "busy"
                     else:
-                        f.error = f.error_kind = ""
+                        # Once is an edit landing mid-upload: not worth showing
+                        f.error, f.error_kind = "", "busy"
                 elif kind not in ("network", "rate") and (
                     was_resync
                     or "must run --resync" in blob
@@ -3265,9 +3280,12 @@ class Daemon:
         return {"message": message}
 
     def _catch_up(self, f: Folder) -> None:
-        """Sync at the first chance, whatever error or backoff was pending before."""
+        """Sync at the first chance, whatever error or backoff was pending before, and without
+        waiting for local edits to settle."""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
         f.error = f.error_kind = ""
+        if f.dirty_since:
+            f.last_event = min(f.last_event, time.time() - DEBOUNCE)
         self._ensure_watching(f)
 
     def _catch_up_folders(self) -> int:
