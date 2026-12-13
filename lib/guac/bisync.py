@@ -8,6 +8,7 @@ A sync that aborts renames the listings to *.lst-err, so the next one can't run 
 
 import os
 import re
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -129,6 +130,8 @@ _ESCAPES = {
 def _go_unquote(quoted: str) -> str:
     """A file name as Go's %q wrote it into a listing. Bytes that aren't UTF-8 come back as
     the surrogates Python uses for such names on Linux."""
+    if "\\" not in quoted:
+        return quoted[1:-1]
     out = bytearray()
     s = quoted[1:-1]
     i = 0
@@ -159,33 +162,38 @@ def _go_unquote(quoted: str) -> str:
 
 class _Listing(NamedTuple):
     head: list[str]  # the comment lines bisync starts a listing with
-    lines: dict[str, str]  # each file's line, by its name as bisync quotes it
-    files: dict[str, Entry]  # each file's size and modification time, by that name
+    lines: dict[str, str]  # each entry's line, by its name as bisync quotes it
+    other: list[str]  # lines read as neither, kept as they are
 
 
 def _read(path: Path) -> _Listing:
+    """A listing, its lines only split at the name: the rest is read as needed (_entry)."""
     head: list[str] = []
     lines: dict[str, str] = {}
-    files: dict[str, Entry] = {}
+    other: list[str] = []
     with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         for raw in fh:
             text = raw.rstrip("\n")
             if text.startswith("#"):
                 head.append(text)
-                continue
-            m = _LINE_RE.match(text)
-            if not m:
-                continue
-            try:
-                when = datetime.strptime(m.group(5) + m.group(7), "%Y-%m-%dT%H:%M:%S%z")
-            except ValueError:
-                continue
-            lines[m.group(8)] = text
-            if m.group(1) != "d":
-                files[m.group(8)] = Entry(
-                    int(m.group(2)), int(when.timestamp()) * 10**9 + int(m.group(6))
-                )
-    return _Listing(head, lines, files)
+            elif (i := text.find(' "')) > 0:
+                lines[text[i + 1 :]] = text
+            elif text:
+                other.append(text)
+    return _Listing(head, lines, other)
+
+
+def _entry(text: str | None) -> Entry | None:
+    """A listing line's file size and modification time; None for a directory, or a line
+    bisync wouldn't read either."""
+    m = _LINE_RE.match(text or "")
+    if not m or m.group(1) == "d":
+        return None
+    try:
+        when = datetime.strptime(m.group(5) + m.group(7), "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return None
+    return Entry(int(m.group(2)), int(when.timestamp()) * 10**9 + int(m.group(6)))
 
 
 def _write(path: Path, listing: _Listing) -> None:
@@ -196,6 +204,7 @@ def _write(path: Path, listing: _Listing) -> None:
     with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
         fh.writelines(text + "\n" for text in listing.head)
         fh.writelines(text + "\n" for text in listing.lines.values())
+        fh.writelines(text + "\n" for text in listing.other)
     os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(tmp, path)
 
@@ -203,7 +212,11 @@ def _write(path: Path, listing: _Listing) -> None:
 def read_listing(path: Path) -> dict[str, Entry]:
     """The files of a bisync listing (directories left out), by name. Lines it can't read are
     left out too."""
-    return {_go_unquote(q): e for q, e in _read(path).files.items()}
+    files = {}
+    for q, text in _read(path).lines.items():
+        if (e := _entry(text)) is not None:
+            files[_go_unquote(q)] = e
+    return files
 
 
 _COPIED_RE = re.compile(r"^[\d/:. ]*INFO\s*:\s*(.+): Copied \([^)]*\)$", re.MULTILINE)
@@ -237,25 +250,44 @@ def record_copies(workdir: Path, output: str) -> list[str]:
     if not copied:
         return []
     l1, l2, n1, n2 = (_read(p) for p in (l1_path, l2_path, n1_path, n2_path))
+    forms: dict[int, dict[str, str]] = {}
+
+    def other_form(listings: tuple[_Listing, ...], q: str) -> bool:
+        """Whether one side holds this file under a name of another Unicode form (NFD on
+        disk, NFC in the cloud): recorded under this one, it would be a file that isn't."""
+        key = id(listings[0])
+        if key not in forms:
+            forms[key] = {
+                unicodedata.normalize("NFC", _go_unquote(k)): k
+                for listing in listings
+                for k in listing.lines
+            }
+        found = forms[key].get(unicodedata.normalize("NFC", _go_unquote(q)))
+        return found is not None and found != q
+
     done = []
-    for q in sorted(set(n1.files) | set(n2.files)):
-        cloud_changed = n1.files.get(q) != l1.files.get(q)
-        local_changed = n2.files.get(q) != l2.files.get(q)
+    for q in sorted(set(n1.lines) | set(n2.lines)):
+        try:
+            name = _go_unquote(q)
+        except (ValueError, IndexError):
+            continue
+        if name not in copied:
+            continue
+        now1, now2 = _entry(n1.lines.get(q)), _entry(n2.lines.get(q))
+        cloud_changed = now1 != _entry(l1.lines.get(q))
+        local_changed = now2 != _entry(l2.lines.get(q))
         if cloud_changed == local_changed:
             continue  # unchanged, or a conflict already
         source = n1 if cloud_changed else n2
-        if q not in source.files:
-            continue  # a deletion
-        try:
-            if _go_unquote(q) not in copied:
-                continue
-        except (ValueError, IndexError):
+        if (now1 if cloud_changed else now2) is None:
+            continue  # a deletion, or a directory
+        if other_form((l2, n2) if cloud_changed else (l1, n1), q):
             continue
         line = source.lines[q]
         # In the new listings too, which bisync replaces when it next lists: recorded twice,
         # the old version would otherwise look like the change, and be recorded back
         l1.lines[q] = l2.lines[q] = n1.lines[q] = n2.lines[q] = line
-        done.append(_go_unquote(q))
+        done.append(name)
     if done:
         for path, listing in (
             (l1_path, l1),

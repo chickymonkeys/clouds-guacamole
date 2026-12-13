@@ -224,6 +224,33 @@ class Listings(unittest.TestCase):
         for side in ("path1", "path2"):
             self.assertEqual(read_listing(self.work / f"x.{side}.lst")["up"].size, 2)
 
+    def test_a_name_held_in_another_unicode_form_is_not_recorded(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        nfc, nfd = "caf\u00e9.md", "cafe\u0301.md"
+        self.stopped(
+            cloud=[line(nfc, 1)],
+            local=[line(nfd, 1)],
+            cloud_then=[line(nfc, 1)],
+            local_then=[line(nfd, 2, later)],
+        )
+        cloud = (self.work / "x.path1.lst").read_text()
+        out = f"INFO  : {nfd}: Copied (replaced existing)\n"
+        self.assertEqual(
+            record_copies(self.work, out), [], "it would add a file that isn't"
+        )
+        self.assertEqual((self.work / "x.path1.lst").read_text(), cloud)
+
+    def test_lines_it_cannot_read_are_kept(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
+            cloud=[line("up", 1), "an odd line\n"],
+            local=[line("up", 1)],
+            cloud_then=[line("up", 1)],
+            local_then=[line("up", 2, later)],
+        )
+        self.assertEqual(record_copies(self.work, "INFO  : up: Copied (new)\n"), ["up"])
+        self.assertIn("an odd line\n", (self.work / "x.path1.lst").read_text())
+
     def test_nothing_to_record(self) -> None:
         self.stopped(
             cloud=[line("up", 1)],

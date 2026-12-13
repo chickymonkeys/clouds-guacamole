@@ -1916,8 +1916,8 @@ class Daemon:
                 log.info(
                     "sync %s: recorded %d file(s) it had copied", f.id, len(copied)
                 )
-        except (OSError, ValueError) as e:
-            log.warning("sync %s: could not record where it stopped: %s", f.id, e)
+        except Exception:
+            log.exception("sync %s: could not record where it stopped", f.id)
 
     def _keep_changes_waiting(self, f: Folder) -> None:
         """A sync that didn't finish may not have carried the edits it set out with."""

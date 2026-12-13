@@ -139,6 +139,12 @@ class RecoverySandbox(unittest.IsolatedAsyncioTestCase):
         return {"success": False, "error": error, "output": {"output": output}}
 
 
+def _write_in_place(path: Path, data: bytes) -> None:
+    """Save over a file's own bytes, as programs that don't write a new file and rename do."""
+    with open(path, "r+b") as fh:
+        fh.write(data)
+
+
 class MockedJobs(RecoverySandbox):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -1504,7 +1510,12 @@ class RealBisyncRecovery(RecoverySandbox):
         self.assertEqual(self.state()["conflictCount"], 1, "and the user is told")
 
     async def save_mid_upload(
-        self, big: Path, *, every_try: bool = False, again: bool = False
+        self,
+        big: Path,
+        *,
+        every_try: bool = False,
+        again: bool = False,
+        in_place: bool = False,
     ) -> bytes:
         """Edit big, then save it again (atomically, as editors do) while a sync uploads it:
         the copy no longer matches its source. bisync copies it again once it settles, and
@@ -1525,15 +1536,20 @@ class RealBisyncRecovery(RecoverySandbox):
                 moving = big.name in self.f.moving
                 if moving and not seen and (every_try or not saves):
                     saved = os.urandom(size)
-                    (big.parent / f"{big.name}.tmp").write_bytes(saved)
-                    os.replace(big.parent / f"{big.name}.tmp", big)
+                    if in_place:
+                        _write_in_place(big, saved)
+                    else:
+                        (big.parent / f"{big.name}.tmp").write_bytes(saved)
+                        os.replace(big.parent / f"{big.name}.tmp", big)
                     saves += 1
                 seen = moving
                 await asyncio.sleep(0.05)
         self.assertTrue(saves, "the upload was never seen under way")
         self.assertFalse(self.f.job_id, "local rclone job timed out")
         log = paths.rclone_log().read_text()
-        self.assertIn("corrupted on transfer", log)
+        self.assertTrue(
+            "corrupted on transfer" in log or "source file is being updated" in log
+        )
         self.assertIn("retrying as --resilient is set", log)
         self.assertEqual(self.f.resync_reason, "")
         self.assertFalse(self.f.attention)
@@ -1572,6 +1588,13 @@ class RealBisyncRecovery(RecoverySandbox):
         await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
         self.assert_both_sides("big.bin", latest)
+        self.assert_no_conflict_copies()
+
+    async def test_file_written_in_place_mid_upload_is_copied_again(self) -> None:
+        # Not every program saves to a new file and renames it
+        big = self.local / "big.bin"
+        saved = await self.save_mid_upload(big, in_place=True)
+        self.assert_both_sides("big.bin", saved)
         self.assert_no_conflict_copies()
 
     async def test_file_saved_through_every_retry_needs_no_resync(self) -> None:
