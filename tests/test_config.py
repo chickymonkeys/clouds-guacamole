@@ -284,6 +284,57 @@ class PathTests(unittest.TestCase):
         )
         self.assertEqual(_transient_failure(broken), "")
 
+    def test_file_changed_under_a_sync(self) -> None:
+        from guac.daemon import _changed_under_sync
+
+        # Google Drive, through rc: the cause only in the lines before the critical one
+        masked = (
+            "2026/12/13 13:23:33 ERROR : .obsidian/plugins/typewriter-mode/data.json: corrupted on "
+            'transfer: md5 hashes differ src(Local file system at /l/x) "a516ec65433e98bd1d63b31e39fbd173" '
+            "vs dst(Google drive root 'Notes') \"77868bf96c204f4e73cb188bc8612bd9\"\n"
+            "2026/12/13 13:23:33 INFO  : .obsidian/plugins/typewriter-mode/data.json: Removing failed copy\n"
+            "2026/12/13 13:23:33 NOTICE: copy2to1: Received error: corrupted on transfer: md5 hashes "
+            "differ - retrying as --resilient is set. Retry 1/3\n"
+            "2026/12/13 13:23:40 ERROR : Bisync critical error: not deleting files as there were IO errors\n"
+            "2026/12/13 13:23:40 ERROR : Bisync aborted. Must run --resync to recover."
+        )
+        self.assertEqual(
+            _changed_under_sync(masked), ".obsidian/plugins/typewriter-mode/data.json"
+        )
+        # The critical line alone names no file; a name may hold ": " itself
+        self.assertEqual(
+            _changed_under_sync(
+                "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ"
+            ),
+            "",
+        )
+        self.assertEqual(
+            _changed_under_sync(
+                "ERROR : Credit Shocks: Draft/main.tex: corrupted on transfer: sizes differ"
+            ),
+            "Credit Shocks: Draft/main.tex",
+        )
+        # Local destinations write a partial file first; caught while still being read
+        self.assertEqual(
+            _changed_under_sync(
+                "ERROR : big.bin.1a7404cb.partial: corrupted on transfer: md5 hashes differ"
+            ),
+            "big.bin",
+        )
+        self.assertEqual(
+            _changed_under_sync(
+                "ERROR : log.txt: Failed to copy: can't copy - source file is being updated "
+                "(size changed from 10 to 20)"
+            ),
+            "log.txt",
+        )
+        for other in (
+            "ERROR : Bisync critical error: not deleting files as there were IO errors",
+            "ERROR : a.md: Failed to copy: permission denied",
+            "ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings",
+        ):
+            self.assertIsNone(_changed_under_sync(other), other)
+
     def test_sync_speed(self) -> None:
         from guac.daemon import _stats_speed
 

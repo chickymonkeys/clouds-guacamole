@@ -61,6 +61,8 @@ FOLLOWUP_DEBOUNCE = 10.0  # changes seen while a sync ran (mostly its own writes
 MAX_DIRTY_WAIT = 30.0  # never hold local changes back longer than this
 SCHEDULER_MAX_SLEEP = 30.0  # the scheduler looks this often even with nothing due
 NETWORK_MAX_BACKOFF = 600.0  # longest wait between tries without a network
+CHANGED_RETRY = 10.0  # first wait after a file was saved again while a sync copied it
+CHANGED_MAX_BACKOFF = 300.0  # longest wait while a file keeps changing under every sync
 MOUNT_TIMEOUT = 90.0
 MAX_WATCH_DIRS = 100000
 MAX_BROWSE_ENTRIES = 2000
@@ -91,7 +93,7 @@ _IGNORED_EVENT_RE = re.compile(
 )
 
 # Failures that pass by themselves: a folder waits them out, nobody has anything to do
-_WAITING_KINDS = ("network", "lock")
+_WAITING_KINDS = ("network", "lock", "busy")
 
 _SYSTEM_DIRS = [
     "/usr",
@@ -448,6 +450,54 @@ def _transient_failure(text: str) -> str:
     critical = "\n".join(l for l in text.splitlines() if "critical error" in l.lower())
     kind = util.classify_error(critical) if critical else "other"
     return kind if kind in ("rate", "network") else ""
+
+
+_CHANGED_FILE_RE = re.compile(
+    r"ERROR\s*:\s*(?!Bisync )(\S.*?): (?:Failed to copy: )?"
+    r"(?:corrupted on transfer|can't copy - source file is being updated)"
+)
+_PARTIAL_SUFFIX_RE = re.compile(r"\.[0-9a-f]{8}\.partial$")
+
+
+def _changed_under_sync(text: str) -> str | None:
+    """The file a sync failed on because it was saved again while being copied: "" when the
+    output doesn't name it, None when no file changed that way.
+
+    rclone checks each copy against its source once written, so a file saved meanwhile (an
+    editor's autosave, a plugin storing its settings) fails as "corrupted on transfer", or as
+    "source file is being updated" when caught while still being read. Nothing is broken, but
+    bisync aborts and asks for a resync. Through rc its --resilient retries can't help: they
+    reset rclone's global error count, while an rc job counts errors in its own stats group.
+    So every retry fails with "not deleting files as there were IO errors", which is often all
+    the critical line says, and the cause is only in the output before it.
+    """
+    low = text.lower()
+    if "corrupted on transfer" not in low and "source file is being updated" not in low:
+        return None
+    m = _CHANGED_FILE_RE.search(text)
+    return _PARTIAL_SUFFIX_RE.sub("", m.group(1).strip()) if m else ""
+
+
+def _offer_recover_backup(workdir: Path) -> bool:
+    """Let --recover revert to the listings an aborted sync set aside, if there's no backup.
+
+    bisync keeps a backup of its listings only after an ordinary sync succeeds, so there is
+    none right after a resync. A sync aborting then (its listings renamed *.lst-err) leaves the
+    next one with "cannot find prior listings", which only a resync gets past. When the sync
+    only met a file changing under it, the listings it set aside are the last good state, and
+    bisync checks the pair agrees before reverting to it, as it does with its own backup.
+    """
+    if any(workdir.glob("*.lst-old")):
+        return False
+    pair = sorted(workdir.glob("*.path[12].lst-err"))
+    if len(pair) != 2:
+        return False
+    for err in pair:
+        old = err.with_name(err.name.removesuffix("-err") + "-old")
+        tmp = old.with_name(old.name + ".tmp")
+        shutil.copy2(err, tmp)
+        os.replace(tmp, old)
+    return True
 
 
 def _stats_speed(stats: dict[str, Any]) -> int:
@@ -1403,11 +1453,15 @@ class Daemon:
             return False
         if f.retry_at > now:
             return False
-        if not f.initialized or f.resync_reason or f.force_next:
+        if not f.initialized or f.force_next:
             return True
-        if f.dirty_since and (
+        settled = not f.dirty_since or (
             now - f.last_event >= DEBOUNCE or now - f.dirty_since >= MAX_DIRTY_WAIT
-        ):
+        )
+        if f.resync_reason:
+            # Waits for local edits to settle like any sync: one saved mid-copy would fail it
+            return settled
+        if f.dirty_since and settled:
             return True
         return now >= f.next_due
 
@@ -1415,12 +1469,17 @@ class Daemon:
         """When _folder_due turns true for f if nothing else changes (inf: not by itself)."""
         if self._folder_blocked(f) or f.remote not in self.remotes:
             return float("inf")
-        if not f.initialized or f.resync_reason or f.force_next:
+        settled_at = (
+            min(f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
+            if f.dirty_since
+            else now
+        )
+        if not f.initialized or f.force_next:
             at = now
+        elif f.resync_reason:
+            at = settled_at
         else:
-            at = f.next_due
-            if f.dirty_since:
-                at = min(at, f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
+            at = min(f.next_due, settled_at) if f.dirty_since else f.next_due
         return max(at, f.retry_at)
 
     def _scheduler_sleep(self, now: float) -> float:
@@ -1698,11 +1757,19 @@ class Daemon:
             detail = util.clean_error(critical or err or text)
             blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
             transient = _transient_failure(blob)
+            # The whole output: the cause often comes long before the critical line
+            changed = _changed_under_sync(err + "\n" + text)
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
                 detail,
-                f" ({transient})" if transient else "",
+                f" ({transient})"
+                if transient
+                else (
+                    " (a file changed while it was copied)"
+                    if changed is not None
+                    else ""
+                ),
             )
             if (
                 "run with --force" in blob
@@ -1760,6 +1827,42 @@ class Daemon:
                     )
                     if "must run --resync" in blob:
                         f.resync_reason = f.resync_reason or "recover"
+                elif kind not in ("network", "rate") and changed is not None:
+                    # A file saved again while this sync copied it. Nothing is broken: once
+                    # the edits settle, an ordinary sync takes the newer copy over, --recover
+                    # restoring the listings set aside. A resync now would meet the same edits
+                    # mid-copy and fail as a repair. A resync that met them stays pending.
+                    if not was_resync:
+                        try:
+                            if await self.fs(
+                                _offer_recover_backup,
+                                paths.bisync_dir(f.id),
+                                timeout=10,
+                            ):
+                                log.info(
+                                    "sync %s: its set-aside listings are the backup to recover from",
+                                    f.id,
+                                )
+                        except (OSError, asyncio.TimeoutError) as e:
+                            log.warning(
+                                "sync %s: could not keep a listing backup: %s", f.id, e
+                            )
+                    f.backoff = min(
+                        max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
+                    )
+                    f.retry_at = now + f.backoff
+                    if f.backoff > CHANGED_RETRY:
+                        # Once is an edit landing mid-upload; every time is worth saying
+                        name = (
+                            f" ({util.neutralize_controls(changed)})" if changed else ""
+                        )
+                        f.error = (
+                            f"A file keeps changing while it syncs{name}. "
+                            "Trying again once it settles."
+                        )
+                        f.error_kind = "busy"
+                    else:
+                        f.error = f.error_kind = ""
                 elif kind not in ("network", "rate") and (
                     was_resync
                     or "must run --resync" in blob

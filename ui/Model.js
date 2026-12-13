@@ -78,6 +78,7 @@ function folderStateText(f) {
     case "pending": return f.resync && f.initialized ? "waiting to resync" : "waiting to sync"
     case "waiting":
       if (f.errorKind === "lock") return "waiting for a previous sync"
+      if (f.errorKind === "busy") return "waiting for edits to settle"
       return f.localChanges ? "no network, changes waiting" : "waiting for network"
     case "paused": return f.localChanges ? "paused, changes waiting" : "paused"
     case "offline":
@@ -126,7 +127,7 @@ function folderStaysListed(f) {
 
 // One phrase for a drive's folders, what the busiest of them is doing, and its tone
 function folderGroup(list) {
-  var attention = 0, retrying = 0, syncing = 0, pending = 0, waiting = 0, paused = 0, offline = 0, changed = 0
+  var attention = 0, retrying = 0, syncing = 0, pending = 0, waiting = 0, settling = 0, paused = 0, offline = 0, changed = 0
   for (var i = 0; i < list.length; i++) {
     var f = list[i] || {}
     if (f.attention || f.state === "attention" || (f.conflictCount || 0) > 0) {
@@ -137,6 +138,7 @@ function folderGroup(list) {
     else if (f.state === "paused") paused++
     else if (f.state === "syncing") syncing++
     else if (f.state === "changes" || f.state === "pending") pending++
+    else if (f.state === "waiting" && f.errorKind === "busy") settling++
     else if (f.state === "waiting") waiting++
     else if (f.state === "offline") {
       offline++
@@ -149,6 +151,7 @@ function folderGroup(list) {
   if (syncing > 0) return { text: syncing + " syncing", tone: "accent", busy: busy }
   if (pending > 0) return { text: pending + " waiting to sync", tone: "accent", busy: false }
   if (waiting > 0) return { text: "waiting for network", tone: "dim", busy: false }
+  if (settling > 0) return { text: "waiting for edits to settle", tone: "dim", busy: false }
   if (offline > 0) return { text: changed > 0 ? "offline, " + changed + " with changes" : "offline", tone: "dim", busy: false }
   if (paused > 0 && paused === list.length) return { text: "paused", tone: "dim", busy: false }
   if (paused > 0) return { text: "synced, " + paused + " paused", tone: "dim", busy: false }

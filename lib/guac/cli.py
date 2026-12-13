@@ -131,6 +131,8 @@ def print_status(state: dict[str, Any]) -> None:
                 detail = f"{st}, changes waiting"
             elif st == "waiting" and f.get("errorKind") == "network":
                 detail = "waiting for network"
+            elif st == "waiting" and f.get("errorKind") == "busy":
+                detail = "waiting for edits to settle"
             p = f.get("progress", {})
             if st == "syncing" and p.get("totalTransfers"):
                 detail = f"syncing {p['transfers']}/{p['totalTransfers']}"
