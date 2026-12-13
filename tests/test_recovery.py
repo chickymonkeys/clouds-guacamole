@@ -34,7 +34,6 @@ from guac.daemon import (
     Folder,
     SyncWorker,
     UserError,
-    _offer_recover_backup,
 )
 from guac.rc import RcError
 
@@ -410,26 +409,25 @@ class FailureTransitions(MockedJobs):
         self.assertEqual(self.f.resync_reason, "recover")
         self.assertEqual(self.f.error_kind, "")
 
-    async def test_set_aside_listings_back_up_only_a_sync_that_set_them_aside(
-        self,
-    ) -> None:
+    async def test_a_stopped_sync_carries_on_from_where_it_began(self) -> None:
         work = paths.ensure_private_dir(paths.bisync_dir("a"))
         for n in (1, 2):
             (work / f"s.path{n}.lst-err").write_text(f"listing {n}")
-        retryable = CHANGED_MID_COPY.replace(
-            "Must run --resync to recover.",
-            "Error is retryable without --resync due to --resilient mode.",
-        )
         await self.start()
-        await self.finish(self.failed_job("bisync aborted", retryable))
-        self.assertEqual(list(work.glob("*.lst-old")), [], "its listings were kept")
-        self.f.retry_at = 0
         # Recorded before anything else runs: a sync started meanwhile would read them
+        with patch.object(self.d, "fs", AsyncMock()) as fs:
+            await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        fs.assert_not_awaited()
+        self.assertEqual(
+            sorted(p.name for p in work.iterdir()), ["s.path1.lst", "s.path2.lst"]
+        )
+        # And after a connection lost mid-sync
+        for n in (1, 2):
+            (work / f"s.path{n}.lst").rename(work / f"s.path{n}.lst-err")
+        self.f.retry_at = 0
         await self.start()
-        self.d.fs = AsyncMock()
-        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
-        self.assertEqual(len(list(work.glob("*.lst-old"))), 2)
-        self.d.fs.assert_not_awaited()
+        await self.finish(self.failed_job(UNREACHABLE))
+        self.assertEqual(len(list(work.glob("*.lst"))), 2)
 
     async def test_another_error_beside_a_changed_file_is_shown(self) -> None:
         # The file that keeps changing must not hide one that can't be read
@@ -1376,48 +1374,13 @@ class WorkOfflineDrives(OfflineSwitch):
         self.d._refresh_quotas.assert_awaited_once()
 
 
-class ListingBackup(unittest.TestCase):
-    def test_set_aside_listings_become_the_backup_only_when_there_is_none(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="gl-") as directory:
-            work = Path(directory)
-            for n in (1, 2):
-                (work / f"Cloud_..l_a.path{n}.lst-err").write_text(f"listing {n}")
-            self.assertTrue(_offer_recover_backup(work))
-            for n in (1, 2):
-                self.assertEqual(
-                    (work / f"Cloud_..l_a.path{n}.lst-old").read_text(), f"listing {n}"
-                )
-                self.assertTrue((work / f"Cloud_..l_a.path{n}.lst-err").exists())
-            self.assertEqual(list(work.glob("*.tmp")), [])
-            (work / "Cloud_..l_a.path1.lst-err").write_text("newer")
-            self.assertFalse(_offer_recover_backup(work), "a backup is never replaced")
-            self.assertEqual(
-                (work / "Cloud_..l_a.path1.lst-old").read_text(), "listing 1"
-            )
-        with tempfile.TemporaryDirectory(prefix="gl-") as directory:
-            # A pair left by an earlier failure, while this sync kept its listings
-            work = Path(directory)
-            for n in (1, 2):
-                (work / f"s.path{n}.lst-err").write_text("long ago")
-                (work / f"s.path{n}.lst").write_text("current")
-            self.assertFalse(_offer_recover_backup(work))
-            for n in (1, 2):
-                (work / f"s.path{n}.lst").unlink()
-            (work / "s.path2.lst-err").rename(work / "t.path2.lst-err")
-            self.assertFalse(_offer_recover_backup(work), "not one pair")
-            self.assertEqual(list(work.glob("*.lst-old")), [])
-        with tempfile.TemporaryDirectory(prefix="gl-") as directory:
-            work = Path(directory)
-            (work / "s.path1.lst-err").write_text("half a pair")
-            self.assertFalse(_offer_recover_backup(work))
-            self.assertFalse(_offer_recover_backup(work / "missing"))
-            self.assertEqual([p.name for p in work.iterdir()], ["s.path1.lst-err"])
-
-
 @unittest.skipUnless(shutil.which("rclone"), "real-job coverage needs rclone")
 class RealBisyncRecovery(RecoverySandbox):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        retry_sleep = patch("guac.daemon.BISYNC_RETRY_SLEEP", 0.5)
+        retry_sleep.start()
+        self.addCleanup(retry_sleep.stop)
         self.f.initialized = False
         for i in range(4):
             (self.cloud / f"{i}.md").write_text(f"original {i}\n")
@@ -1526,39 +1489,47 @@ class RealBisyncRecovery(RecoverySandbox):
             self.assertIn(whole, versions, f"the whole file is in {directory}")
         self.assertEqual(self.state()["conflictCount"], 1, "and the user is told")
 
-    async def save_mid_upload(self, big: Path) -> bytes:
+    async def save_mid_upload(self, big: Path, *, every_try: bool = False) -> bytes:
         """Edit big, then save it again (atomically, as editors do) while a sync uploads it:
-        the copy no longer matches its source, and bisync aborts asking for a resync."""
+        the copy no longer matches its source. bisync copies it again once it settles, and
+        the sync succeeds. Saved again on every try, the sync stops instead."""
         launch = self.d._launch_rcd
 
         async def throttled(sock: Path, rcc: Any, extra: list[str]) -> Any:
             return await launch(sock, rcc, [*extra, "--bwlimit=256K"])
 
-        big.write_bytes(os.urandom(1 << 20))
-        saved = os.urandom(1 << 20)
-        replaced = False
+        size = 512 << 10
+        big.write_bytes(os.urandom(size))
+        saved, saves, seen = b"", 0, False
         with patch.object(self.d, "_launch_rcd", throttled):
             self.assertTrue(await self.d._start_sync(self.f))
-            deadline = time.monotonic() + 40
+            deadline = time.monotonic() + 60
             while self.f.job_id and time.monotonic() < deadline:
                 await self.d._poll_job(self.f)
-                if not replaced and big.name in self.f.moving:
+                moving = big.name in self.f.moving
+                if moving and not seen and (every_try or not saves):
+                    saved = os.urandom(size)
                     (big.parent / f"{big.name}.tmp").write_bytes(saved)
                     os.replace(big.parent / f"{big.name}.tmp", big)
-                    replaced = True
+                    saves += 1
+                seen = moving
                 await asyncio.sleep(0.05)
-        self.assertTrue(replaced, "the upload was never seen under way")
+        self.assertTrue(saves, "the upload was never seen under way")
         self.assertFalse(self.f.job_id, "local rclone job timed out")
         log = paths.rclone_log().read_text()
         self.assertIn("corrupted on transfer", log)
-        self.assertIn("Must run --resync", log)
-        self.assertNotIn("retrying as --resilient is set", log, "no futile retries")
+        self.assertIn("retrying as --resilient is set", log)
         self.assertEqual(self.f.resync_reason, "")
         self.assertFalse(self.f.attention)
-        # Read from real output as a file saved mid-copy, and nothing else
-        self.assertEqual((self.f.error, self.f.error_kind), ("", "busy"))
-        self.assertEqual(self.f.backoff, CHANGED_RETRY)
-        self.f.retry_at = 0
+        if every_try:
+            self.assertIn("Must run --resync", log)
+            # Read from real output as a file saved mid-copy, and nothing else
+            self.assertEqual((self.f.error, self.f.error_kind), ("", "busy"))
+            self.assertEqual(self.f.backoff, CHANGED_RETRY)
+            self.f.retry_at = 0
+        else:
+            self.assertIn("Bisync successful", log)
+            self.assertEqual(self.state()["state"], "synced", self.f.error)
         return saved
 
     def assert_no_conflict_copies(self) -> None:
@@ -1566,46 +1537,72 @@ class RealBisyncRecovery(RecoverySandbox):
         for directory in (self.local, self.cloud):
             self.assertEqual(list(directory.glob("*conflict*")), [], directory)
 
-    async def test_file_saved_again_mid_upload_needs_no_resync(self) -> None:
-        # Right after a resync, so bisync has no listing backup of its own to recover from
+    def assert_both_sides(self, name: str, content: bytes | str) -> None:
+        for directory in (self.local, self.cloud):
+            got = (directory / name).read_bytes()
+            want = content.encode() if isinstance(content, str) else content
+            self.assertEqual(got, want, directory / name)
+
+    async def test_file_saved_again_mid_upload_is_copied_again_in_the_same_sync(
+        self,
+    ) -> None:
         big = self.local / "big.bin"
         saved = await self.save_mid_upload(big)
+        self.assert_both_sides("big.bin", saved)
+        self.assert_no_conflict_copies()
+        latest = os.urandom(1 << 10)
+        big.write_bytes(latest)
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assert_both_sides("big.bin", latest)
+        self.assert_no_conflict_copies()
+
+    async def test_file_saved_through_every_retry_needs_no_resync(self) -> None:
+        # Right after a resync, so bisync has no listing backup of its own to recover from
+        big = self.local / "big.bin"
+        saved = await self.save_mid_upload(big, every_try=True)
         await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
         self.assertFalse(self.f.run_resync, "an ordinary sync is all it takes")
-        self.assertIn("Reverting to prior backup", paths.rclone_log().read_text())
-        self.assertEqual((self.cloud / "big.bin").read_bytes(), saved)
-        self.assertEqual(big.read_bytes(), saved)
+        self.assert_both_sides("big.bin", saved)
         self.assert_no_conflict_copies()
 
-    async def test_saving_on_after_a_failed_upload_makes_no_conflict_copy(self) -> None:
+    async def test_saving_on_after_a_stopped_sync_makes_no_conflict_copy(self) -> None:
         # Typing goes on: by the retry, the file has been saved yet again
         big = self.local / "big.bin"
-        await self.save_mid_upload(big)
+        await self.save_mid_upload(big, every_try=True)
         latest = os.urandom(1 << 20)
         big.write_bytes(latest)
         await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
-        self.assertEqual((self.cloud / "big.bin").read_bytes(), latest)
-        self.assertEqual(big.read_bytes(), latest)
+        self.assert_both_sides("big.bin", latest)
         self.assert_no_conflict_copies()
 
-    async def test_a_file_uploaded_before_the_failure_and_edited_again_keeps_both(
+    async def test_a_file_copied_before_the_stop_and_saved_again_makes_no_conflict_copy(
         self,
     ) -> None:
-        # bisync keeps no record of what an aborted sync did copy: to the retry, a file that
-        # went up then and was saved again since has changed on both sides. Nothing is lost,
-        # and the user is told, as after a connection lost mid-sync
+        # The stopped sync did copy this one: to the retry it looks changed on both sides
         (self.local / "0.md").write_text("first edit\n")
-        await self.save_mid_upload(self.local / "big.bin")
+        await self.save_mid_upload(self.local / "big.bin", every_try=True)
         self.assertEqual((self.cloud / "0.md").read_text(), "first edit\n")
         (self.local / "0.md").write_text("second edit\n")
         await self.sync()
         self.assertEqual(self.state()["state"], "synced", self.f.error)
         self.assertFalse(self.f.run_resync)
-        for directory in (self.local, self.cloud):
-            self.assertEqual((directory / "0.md").read_text(), "second edit\n")
-            self.assertEqual((directory / "0.conflict1.md").read_text(), "first edit\n")
+        self.assert_both_sides("0.md", "second edit\n")
+        self.assert_no_conflict_copies()
+
+    async def test_a_file_another_device_saved_meanwhile_still_keeps_both(self) -> None:
+        (self.local / "0.md").write_text("first edit\n")
+        await self.save_mid_upload(self.local / "big.bin", every_try=True)
+        (self.cloud / "0.md").write_text("their edit\n")
+        now = time.time()
+        os.utime(self.cloud / "0.md", (now - 5, now - 5))
+        (self.local / "0.md").write_text("my second edit\n")
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assert_both_sides("0.md", "my second edit\n")
+        self.assert_both_sides("0.conflict1.md", "their edit\n")
         self.assertEqual(self.state()["conflicts"], ["0.conflict1.md"])
 
     async def test_cloud_copy_removed_by_a_failed_upload_never_costs_the_file(
@@ -1618,7 +1615,7 @@ class RealBisyncRecovery(RecoverySandbox):
         await self.sync()
         await self.sync()  # now in the listings and in their backup
         self.assertTrue((self.cloud / "big.bin").exists())
-        await self.save_mid_upload(big)
+        await self.save_mid_upload(big, every_try=True)
         (self.cloud / "big.bin").unlink(missing_ok=True)
         latest = os.urandom(1 << 20)
         big.write_bytes(latest)

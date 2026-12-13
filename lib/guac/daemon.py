@@ -30,10 +30,11 @@ import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, config, filters, paths, providers, recent, util
+from . import __version__, bisync, config, filters, paths, providers, recent, util
 from .inotify import (
     IN_CLOSE_WRITE,
     IN_CREATE,
@@ -63,6 +64,15 @@ SCHEDULER_MAX_SLEEP = 30.0  # the scheduler looks this often even with nothing d
 NETWORK_MAX_BACKOFF = 600.0  # longest wait between tries without a network
 CHANGED_RETRY = 10.0  # first wait after a file was saved again while a sync copied it
 CHANGED_MAX_BACKOFF = 300.0  # longest wait while a file keeps changing under every sync
+BISYNC_RETRIES = (
+    3  # copies bisync tries again within a sync, when a file was saved mid-copy
+)
+BISYNC_RETRY_SLEEP = 5.0  # and how long it lets the file settle before each
+# Each sync runs alone in its own rclone process, and in that process's global stats, as the
+# command line does. bisync's retries clear the errors of those stats only (rclone 1.76), while
+# a sync checks its own before deleting: in any other group no retry could ever succeed.
+SYNC_STATS_GROUP = "global_stats"
+FINISH_COPY_MAX_SIZE = 64 << 20  # larger files a stopped sync copied are left to bisync
 MOUNT_TIMEOUT = 90.0
 MAX_WATCH_DIRS = 100000
 MAX_BROWSE_ENTRIES = 2000
@@ -453,83 +463,35 @@ def _transient_failure(text: str) -> str:
     return kind if kind in ("rate", "network") else ""
 
 
-# The log level opens the line, after the date and time if any: a file name can say anything
-_ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
-_CHANGED_PHRASES = ("corrupted on transfer", "source file is being updated")
-_CHANGED_FILE_RE = re.compile(
-    r"(?!Bisync )(\S.*?): (?:Failed to copy: )?"
-    r"(?:corrupted on transfer|can't copy - source file is being updated)"
-)
-_PARTIAL_SUFFIX_RE = re.compile(r"\.[0-9a-f]{8}\.partial$")
-
-
-def _sync_errors(text: str, err: str) -> list[str]:
-    """What a failed sync's errors say: its job's error, then the ERROR lines of its output
-    without their prefix. The other lines list file names, which can hold any words."""
-    lines = [l.strip() for l in err.splitlines() if l.strip()]
-    return lines + [m.group(1).strip() for m in _ERROR_LINE_RE.finditer(text)]
-
-
-def _changed_under_sync(text: str, err: str = "") -> str | None:
-    """The file a sync failed on because it was saved again while being copied: "" when the
-    output doesn't name it, None when no file changed that way.
-
-    rclone checks each copy against its source once written, so a file saved meanwhile (an
-    editor's autosave, a plugin storing its settings) fails as "corrupted on transfer", or as
-    "source file is being updated" when caught while still being read. Nothing is broken, but
-    bisync aborts and asks for a resync. With bisync's in-run retries on (they are off: see
-    _start_sync) each one fails with "not deleting files as there were IO errors", which is
-    then all the critical line says: the cause is only in the output before it.
-    """
-    errors = _sync_errors(text, err)
-    if not any(p in e.lower() for e in errors for p in _CHANGED_PHRASES):
+def _stat_entry(path: str) -> bisync.Entry | None:
+    """A local file's size and modification time, as bisync lists them; None for anything
+    but a file."""
+    try:
+        st = os.stat(path)
+    except OSError:
         return None
-    for e in errors:
-        if m := _CHANGED_FILE_RE.match(e):
-            return _PARTIAL_SUFFIX_RE.sub("", m.group(1).strip())
-    return ""
+    return bisync.Entry(st.st_size, st.st_mtime_ns) if os.path.isfile(path) else None
 
 
-def _other_sync_error(text: str, err: str = "") -> str:
-    """The first error of a failed sync that isn't a file changing under it, nor what follows
-    from one ("" when there is none): a file that couldn't be read fails the same sync."""
-    for e in _sync_errors(text, err):
-        low = e.lower()
-        if (
-            any(p in low for p in _CHANGED_PHRASES)
-            or "as there were io errors" in low
-            or low.startswith("bisync aborted")
-        ):
-            continue
-        return e
-    return ""
+_RFC3339_RE = re.compile(r"^(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
 
 
-def _offer_recover_backup(workdir: Path) -> bool:
-    """Let --recover revert to the listings an aborted sync set aside, if there's no backup.
-
-    bisync keeps a backup of its listings only after an ordinary sync succeeds, so there is
-    none right after a resync. A sync aborting then (its listings renamed *.lst-err) leaves the
-    next one with "cannot find prior listings", which only a resync gets past. When the sync
-    only met a file changing under it, the listings it set aside are the last good state, and
-    bisync checks the pair agrees before reverting to it, as it does with its own backup.
-
-    Only a pair this sync set aside: then its listings are gone, and the renaming replaced any
-    pair left by an earlier failure. Call it only after a sync that said "must run --resync".
-    """
-    if any(workdir.glob("*.lst-old")) or any(workdir.glob("*.path[12].lst")):
-        return False
-    pair = sorted(workdir.glob("*.path[12].lst-err"))
-    if len(pair) != 2 or {p.name.replace(".path2.", ".path1.") for p in pair} != {
-        pair[0].name
-    }:
-        return False
-    for err in pair:
-        old = err.with_name(err.name.removesuffix("-err") + "-old")
-        tmp = old.with_name(old.name + ".tmp")
-        shutil.copy2(err, tmp)
-        os.replace(tmp, old)
-    return True
+def _rc_entry(res: dict[str, Any]) -> bisync.Entry | None:
+    """A cloud file's size and modification time from operations/stat; None for anything but
+    a file, or a time that doesn't read."""
+    item = res.get("item")
+    if not isinstance(item, dict) or item.get("IsDir"):
+        return None
+    m = _RFC3339_RE.match(str(item.get("ModTime", "")))
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        when = datetime.fromisoformat(m.group(1) + zone)
+    except ValueError:
+        return None
+    frac = int((m.group(2) or "0").ljust(9, "0"))
+    return bisync.Entry(int(item.get("Size", -1)), int(when.timestamp()) * 10**9 + frac)
 
 
 def _stats_speed(stats: dict[str, Any]) -> int:
@@ -1617,17 +1579,15 @@ class Daemon:
             # Local files a sync overwrites or deletes are moved here instead of being lost
             "backupDir2": str(paths.backup_dir(f.id) / time.strftime("%Y-%m-%d")),
             "_async": True,
-            "_group": f"guac/{f.id}",
+            "_group": SYNC_STATS_GROUP,
             "_config": {
                 # notes.conflict1.md rather than notes.md.conflict1, so it still opens in the
                 # right app
                 "SuffixKeepExtension": True,
-                # No --resilient retries within a sync. Through rc they can't succeed: they reset
-                # rclone's global error count, but an rc job counts errors in its own stats group
-                # (rclone 1.76). Each still copies files, so one for a file being saved leaves
-                # an older version in the cloud, and the next save makes it a conflict copy.
-                # The daemon retries the whole sync instead.
-                "Retries": 1,
+                # A file saved while it was copied is copied again within the same sync, once
+                # it settles (--resilient)
+                "Retries": BISYNC_RETRIES,
+                "RetriesInterval": f"{BISYNC_RETRY_SLEEP}s",
             },
         }
         if not f.initialized or f.resync_reason:
@@ -1643,6 +1603,8 @@ class Daemon:
             self._persist_folder(f)
         worker = await self._start_worker(f)
         try:
+            if not f.run_resync:
+                await self._finish_copies(f, worker.rcc, params["path1"], link)
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
         except Exception:
             await self._stop_worker(f.id)
@@ -1672,7 +1634,7 @@ class Daemon:
     async def _poll_job(self, f: Folder) -> None:
         if f.stopping:
             return
-        group = f"guac/{f.id}"
+        group = SYNC_STATS_GROUP
         job = f.job_id
         w = self.workers.get(f.id)
         lost = w is None or w.proc.returncode is not None
@@ -1728,7 +1690,7 @@ class Daemon:
         await self._finish_sync(f, js)
 
     async def _finish_sync(self, f: Folder, js: dict[str, Any]) -> None:
-        group = f"guac/{f.id}"
+        group = SYNC_STATS_GROUP
         changes = checks = 0
         w = self.workers.get(f.id)
         try:
@@ -1807,7 +1769,7 @@ class Daemon:
             blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
             transient = _transient_failure(blob)
             # The whole output: the cause often comes long before the critical line
-            changed = _changed_under_sync(text, err)
+            changed = bisync.changed_under_sync(text, err)
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
@@ -1877,24 +1839,13 @@ class Daemon:
                     if "must run --resync" in blob:
                         f.resync_reason = f.resync_reason or "recover"
                 elif kind not in ("network", "rate") and changed is not None:
-                    # A file saved again while this sync copied it. Nothing is broken: once
-                    # the edits settle, an ordinary sync takes the newer copy over, --recover
-                    # restoring the listings set aside. A resync now would meet the same edits
+                    # A file saved again every time this sync copied it. Nothing is broken:
+                    # once the edits settle, an ordinary sync takes the newer copy over, from
+                    # the listings this one began with. A resync now would meet the same edits
                     # mid-copy and fail as a repair. A resync that met them stays pending.
-                    if not was_resync and "must run --resync" in blob:
-                        # Not awaited: until this result is recorded, nothing may start
-                        # another sync of the folder, which would read these listings
-                        try:
-                            if _offer_recover_backup(paths.bisync_dir(f.id)):
-                                log.info(
-                                    "sync %s: its set-aside listings are the backup to recover from",
-                                    f.id,
-                                )
-                        except OSError as e:
-                            log.warning(
-                                "sync %s: could not keep a listing backup: %s", f.id, e
-                            )
-                    other = _other_sync_error(text, err)
+                    if not was_resync:
+                        self._restore_listings(f)
+                    other = bisync.other_sync_error(text, err)
                     # Counted by its own kind: a backoff left by a network outage isn't a streak
                     streak = f.error_kind in ("busy", "changing")
                     stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
@@ -1962,6 +1913,8 @@ class Daemon:
                     # a transfer sets the listings aside, and --recover puts them back on the
                     # next ordinary sync. A resync would bring back files deleted since the
                     # last sync. Should the backups be gone, that sync says so and repairs.
+                    if not was_resync:
+                        self._restore_listings(f)
                     if f.error_kind in ("busy", "changing"):
                         # The waits for a changing file aren't this error's to double
                         f.backoff = 0
@@ -1990,6 +1943,95 @@ class Daemon:
         self._recent_due = now + 1
         self.mark()
         self.wake()
+
+    def _restore_listings(self, f: Folder) -> None:
+        """See bisync.restore_listings. Not awaited: until this result is recorded, nothing may
+        start another sync of the folder, which would read the listings."""
+        try:
+            if bisync.restore_listings(paths.bisync_dir(f.id)):
+                log.info("sync %s: the next one carries on from where it began", f.id)
+        except OSError as e:
+            log.warning("sync %s: could not restore its listings: %s", f.id, e)
+
+    async def _finish_copies(
+        self, f: Folder, rcc: RcClient, cloud: str, local: str
+    ) -> None:
+        """Finish what a sync that stopped had copied, wherever the file was saved again since
+        on the side it came from.
+
+        The next sync compares with the listings from before the stopped one, so it finds such
+        a file changed on both sides and keeps both versions, one as a conflict copy, though
+        one is only this device's own earlier version. Copied over first, both sides are the
+        same, which bisync takes as agreed. Only while the other side still holds exactly what
+        was copied: changed in any other way (another device saved the file meanwhile) it's a
+        real conflict, and bisync keeps both. Whatever fails here is left to bisync.
+        """
+        try:
+            copies = await self.fs(
+                bisync.unfinished_copies, paths.bisync_dir(f.id), timeout=30
+            )
+            if not copies:
+                return
+            info = await self.rc(
+                "operations/fsinfo", {"fs": cloud}, timeout=30, client=rcc
+            )
+            # A cloud keeping no modification times (or keeping them coarsely) can't tell
+            # this device's copy from another's
+            window = int(info.get("Precision") or 0)
+            if not 0 < window <= 10**9:
+                return
+            for c in copies:
+                if c.entry.size > FINISH_COPY_MAX_SIZE:
+                    continue
+                here = await self.fs(
+                    _stat_entry, os.path.join(local, c.name), timeout=10
+                )
+                there = _rc_entry(
+                    await self.rc(
+                        "operations/stat",
+                        {"fs": cloud, "remote": c.name},
+                        timeout=30,
+                        client=rcc,
+                    )
+                )
+                src, dst = (here, there) if c.upload else (there, here)
+                if src is None or bisync.same_version(src, c.entry, window):
+                    continue  # not saved again since
+                if not bisync.same_version(dst, c.entry, window):
+                    continue  # not copied, or changed since by someone else
+                ends = [(local, c.name), (cloud, c.name)]
+                (src_fs, src_name), (dst_fs, dst_name) = (
+                    ends if c.upload else ends[::-1]
+                )
+                try:
+                    await self.rc(
+                        "operations/copyfile",
+                        {
+                            "srcFs": src_fs,
+                            "srcRemote": src_name,
+                            "dstFs": dst_fs,
+                            "dstRemote": dst_name,
+                        },
+                        timeout=300,
+                        client=rcc,
+                    )
+                    log.info(
+                        "sync %s: finished copying %s, saved again since",
+                        f.id,
+                        util.neutralize_controls(c.name),
+                    )
+                except (RcError, asyncio.TimeoutError) as e:
+                    # Saved yet again mid-copy, most likely: bisync sorts it out
+                    log.info(
+                        "sync %s: could not finish copying %s: %s",
+                        f.id,
+                        util.neutralize_controls(c.name),
+                        e,
+                    )
+        except (RcError, OSError, ValueError, asyncio.TimeoutError) as e:
+            log.warning(
+                "sync %s: could not finish the copies of the last one: %s", f.id, e
+            )
 
     def _keep_changes_waiting(self, f: Folder) -> None:
         """A sync that didn't finish may not have carried the edits it set out with."""

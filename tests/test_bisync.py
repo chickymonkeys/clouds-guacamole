@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Unit tests for what guacd reads from rclone bisync (no rclone needed)."""
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from guac.bisync import (
+    Echo,
+    Entry,
+    changed_under_sync,
+    other_sync_error,
+    read_listing,
+    restore_listings,
+    same_version,
+    unfinished_copies,
+)
+from guac.daemon import _rc_entry
+
+HEADER = "# bisync listing v1 from 2026-12-13T12:00:00.000000000+0100\n"
+
+
+def line(name: str, size: int, when: str = "2026-12-13T12:00:00.000000000+0100") -> str:
+    quoted = '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"- {size:8d} - - {when} {quoted}\n"
+
+
+def write(path: Path, *lines: str, age: float = 0) -> None:
+    path.write_text(HEADER + "".join(lines))
+    if age:
+        t = time.time() - age
+        os.utime(path, (t, t))
+
+
+class SyncErrors(unittest.TestCase):
+    def test_file_changed_under_a_sync(self) -> None:
+        # Google Drive, through rc: the cause only in the lines before the critical one
+        masked = (
+            "2026/12/13 13:23:33 ERROR : .obsidian/plugins/typewriter-mode/data.json: corrupted on "
+            'transfer: md5 hashes differ src(Local file system at /l/x) "a516ec65433e98bd1d63b31e39fbd173" '
+            "vs dst(Google drive root 'Notes') \"77868bf96c204f4e73cb188bc8612bd9\"\n"
+            "2026/12/13 13:23:33 INFO  : .obsidian/plugins/typewriter-mode/data.json: Removing failed copy\n"
+            "2026/12/13 13:23:33 NOTICE: copy2to1: Received error: corrupted on transfer: md5 hashes "
+            "differ - retrying as --resilient is set. Retry 1/3\n"
+            "2026/12/13 13:23:40 ERROR : Bisync critical error: not deleting files as there were IO errors\n"
+            "2026/12/13 13:23:40 ERROR : Bisync aborted. Must run --resync to recover."
+        )
+        self.assertEqual(
+            changed_under_sync(masked), ".obsidian/plugins/typewriter-mode/data.json"
+        )
+        # The critical line alone names no file; a name may hold ": " itself
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ"
+            ),
+            "",
+        )
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : Credit Shocks: Draft/main.tex: corrupted on transfer: sizes differ"
+            ),
+            "Credit Shocks: Draft/main.tex",
+        )
+        # Local destinations write a partial file first; caught while still being read
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : big.bin.1a7404cb.partial: corrupted on transfer: md5 hashes differ"
+            ),
+            "big.bin",
+        )
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : log.txt: Failed to copy: can't copy - source file is being updated "
+                "(size changed from 10 to 20)"
+            ),
+            "log.txt",
+        )
+        for other in (
+            "ERROR : Bisync critical error: not deleting files as there were IO errors",
+            "ERROR : a.md: Failed to copy: permission denied",
+            "ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings",
+        ):
+            self.assertIsNone(changed_under_sync(other), other)
+        # Only what the errors say: other lines list file names, which can say anything
+        self.assertIsNone(
+            changed_under_sync(
+                "INFO  : notes/why corrupted on transfer.md: Copied (new)\n"
+                "ERROR : a.md: Failed to copy: permission denied\n"
+                "ERROR : Bisync aborted. Must run --resync to recover."
+            )
+        )
+        # The job's own error counts as one, prefix or not
+        self.assertEqual(
+            changed_under_sync("", "Bisync critical error: corrupted on transfer: x"),
+            "",
+        )
+
+    def test_other_error_beside_a_changed_file(self) -> None:
+        changed = (
+            "2026/12/13 13:23:33 ERROR : data.json: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:23:33 INFO  : data.json: Removing failed copy\n"
+            "2026/12/13 13:23:40 ERROR : Drive root 'Notes': not deleting files as there were IO errors\n"
+            "2026/12/13 13:23:40 ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:23:40 ERROR : Bisync aborted. Must run --resync to recover."
+        )
+        self.assertEqual(other_sync_error(changed, "bisync aborted"), "")
+        self.assertEqual(
+            other_sync_error(
+                "ERROR : a.md: Failed to copy: permission denied\n" + changed
+            ),
+            "a.md: Failed to copy: permission denied",
+        )
+        self.assertEqual(
+            other_sync_error(changed, "Bisync critical error: context canceled"),
+            "Bisync critical error: context canceled",
+        )
+
+
+class Listings(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gb-")
+        self.work = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_read_listing(self) -> None:
+        path = self.work / "x.path1.lst"
+        path.write_text(
+            HEADER
+            + 'd        0 - - 2026-12-13T12:00:00.000000000+0100 "notes"\n'
+            + '-       12 md5:0a1b - 2026-12-13T12:00:00.123456789+0100 "notes/a \\"b\\".md"\n'
+            + '-        5 - - 2026-12-13T11:00:00.000000000+0000 "caf\u00e9/\\t\\x80.md"\n'
+            + "garbage that bisync never writes\n"
+        )
+        files = read_listing(path)
+        self.assertEqual(sorted(files), ["café/\t\udc80.md", 'notes/a "b".md'])
+        self.assertEqual(files['notes/a "b".md'], Entry(12, 1797159600123456789))
+        # The same instant, written from another time zone
+        self.assertEqual(files["café/\t\udc80.md"].mtime_ns, 1797159600 * 10**9)
+
+    def test_same_version(self) -> None:
+        a = Entry(5, 1_000_000_000)
+        self.assertTrue(same_version(a, Entry(5, 1_000_400_000), 1_000_000))
+        self.assertFalse(same_version(a, Entry(5, 1_002_000_000), 1_000_000))
+        self.assertFalse(same_version(a, Entry(6, 1_000_000_000), 1_000_000))
+        self.assertFalse(same_version(a, None, 1_000_000))
+
+    def test_rc_entry(self) -> None:
+        item = {"Size": 5, "ModTime": "2026-12-13T12:00:00.123456789+01:00"}
+        self.assertEqual(_rc_entry({"item": item}), Entry(5, 1797159600123456789))
+        item["ModTime"] = "2026-12-13T11:00:00.5Z"
+        self.assertEqual(_rc_entry({"item": item}), Entry(5, 1797159600500000000))
+        self.assertIsNone(_rc_entry({"item": None}))
+        self.assertIsNone(_rc_entry({"item": {**item, "IsDir": True}}))
+
+    def pairs(
+        self,
+        *,
+        cloud: list[str],
+        local: list[str],
+        cloud_then: list[str],
+        local_then: list[str],
+    ) -> None:
+        write(self.work / "x.path1.lst", *cloud, age=60)
+        write(self.work / "x.path2.lst", *local, age=60)
+        write(self.work / "x.path1.lst-new", *cloud_then)
+        write(self.work / "x.path2.lst-new", *local_then)
+
+    def test_unfinished_copies(self) -> None:
+        later = "2026-12-13T12:05:00.000000000+0100"
+        self.pairs(
+            cloud=[
+                line("same", 1),
+                line("up", 1),
+                line("down", 1),
+                line("both", 1),
+                line("gone", 1),
+            ],
+            local=[
+                line("same", 1),
+                line("up", 1),
+                line("down", 1),
+                line("both", 1),
+                line("gone", 1),
+            ],
+            cloud_then=[
+                line("same", 1),
+                line("up", 1),
+                line("down", 2, later),
+                line("both", 2, later),
+                line("gone", 1),
+            ],
+            local_then=[
+                line("same", 1),
+                line("up", 2, later),
+                line("down", 1),
+                line("both", 3, later),
+                line("new", 4, later),
+            ],
+        )
+        self.assertEqual(
+            unfinished_copies(self.work),
+            [
+                Echo("down", False, Entry(2, 1797159900 * 10**9)),
+                Echo("new", True, Entry(4, 1797159900 * 10**9)),
+                Echo("up", True, Entry(2, 1797159900 * 10**9)),
+            ],
+            "changed on one side only, and still there: not both, nor a deletion",
+        )
+
+    def test_no_unfinished_copies_after_a_finished_sync(self) -> None:
+        self.pairs(
+            cloud=[line("up", 1)],
+            local=[line("up", 1)],
+            cloud_then=[line("up", 1)],
+            local_then=[line("up", 2)],
+        )
+        for p in self.work.glob("*.lst-new"):
+            t = time.time() - 120
+            os.utime(p, (t, t))
+        self.assertEqual(unfinished_copies(self.work), [], "older than the listings")
+        for p in self.work.glob("*.lst-new"):
+            p.unlink()
+        self.assertEqual(unfinished_copies(self.work), [])
+
+
+class ListingRestore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gb-")
+        self.work = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_set_aside_listings_come_back(self) -> None:
+        for n in (1, 2):
+            write(self.work / f"s.path{n}.lst-err", line(f"listing {n}", n), age=60)
+            write(self.work / f"s.path{n}.lst-new", line("newer", 9))
+        self.assertTrue(restore_listings(self.work))
+        for n in (1, 2):
+            self.assertIn(f"listing {n}", (self.work / f"s.path{n}.lst").read_text())
+        self.assertEqual(list(self.work.glob("*.lst-err")), [])
+        self.assertFalse(restore_listings(self.work), "nothing set aside any more")
+
+    def test_also_with_no_new_listings(self) -> None:
+        # Aborted before it listed: what it set aside is still all there was
+        for n in (1, 2):
+            write(self.work / f"s.path{n}.lst-err", line("x", 1))
+        self.assertTrue(restore_listings(self.work))
+
+    def test_listings_rewritten_before_the_abort_stay_aside(self) -> None:
+        for n in (1, 2):
+            write(self.work / f"s.path{n}.lst-new", line("x", 1), age=60)
+            write(self.work / f"s.path{n}.lst-err", line("x", 2))
+        self.assertFalse(restore_listings(self.work))
+        self.assertEqual(len(list(self.work.glob("*.lst-err"))), 2)
+
+    def test_listings_still_there_or_not_one_pair(self) -> None:
+        for n in (1, 2):
+            write(self.work / f"s.path{n}.lst-err", line("long ago", 1), age=60)
+            write(self.work / f"s.path{n}.lst", line("current", 1))
+        self.assertFalse(restore_listings(self.work), "this sync kept its listings")
+        for n in (1, 2):
+            (self.work / f"s.path{n}.lst").unlink()
+        (self.work / "s.path2.lst-err").rename(self.work / "t.path2.lst-err")
+        self.assertFalse(restore_listings(self.work), "not one pair")
+        self.assertFalse(restore_listings(self.work / "missing"))
+
+
+if __name__ == "__main__":
+    unittest.main()
