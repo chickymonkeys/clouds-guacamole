@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from guac import config, filters, paths, providers
 from guac.daemon import (
+    CHANGED_MAX_BACKOFF,
     CHANGED_RETRY,
     DEBOUNCE,
     MAX_DIRTY_WAIT,
@@ -409,6 +410,81 @@ class FailureTransitions(MockedJobs):
         self.assertEqual(self.f.resync_reason, "recover")
         self.assertEqual(self.f.error_kind, "")
 
+    async def test_set_aside_listings_back_up_only_a_sync_that_set_them_aside(
+        self,
+    ) -> None:
+        work = paths.ensure_private_dir(paths.bisync_dir("a"))
+        for n in (1, 2):
+            (work / f"s.path{n}.lst-err").write_text(f"listing {n}")
+        retryable = CHANGED_MID_COPY.replace(
+            "Must run --resync to recover.",
+            "Error is retryable without --resync due to --resilient mode.",
+        )
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", retryable))
+        self.assertEqual(list(work.glob("*.lst-old")), [], "its listings were kept")
+        self.f.retry_at = 0
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(len(list(work.glob("*.lst-old"))), 2)
+
+    async def test_another_error_beside_a_changed_file_is_shown(self) -> None:
+        # The file that keeps changing must not hide one that can't be read
+        await self.start()
+        await self.finish(
+            self.failed_job(
+                "bisync aborted",
+                "ERROR : a.md: Failed to copy: permission denied\n" + CHANGED_MID_COPY,
+            )
+        )
+        self.assertIn("permission denied", self.f.error)
+        self.assertEqual(self.f.error_kind, "other")
+        self.assertEqual(self.f.backoff, 60)
+        self.assertEqual(self.f.resync_reason, "", "still no resync")
+        self.assertFalse(self.f.attention)
+
+    async def test_a_forced_sync_meeting_a_changed_file_is_retried_forced(self) -> None:
+        self.f.initialized = True
+        self.d._folder_attention(self.f, "safety", "Check both copies")
+        await self.d.cmd_resolve({"id": "a", "action": "force"})
+        self.assertTrue((await self.start())["force"])
+        self.d._mark_folder_dirty(self.f, time.time())
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertTrue(self.f.force_next, "Sync anyway still applies")
+        due = self.f.retry_at
+        self.assertTrue(self.d._folder_due(self.f, due + 1))
+        self.d._mark_folder_dirty(self.f, due)
+        self.assertFalse(self.d._folder_due(self.f, due + 1), "once edits settle")
+        self.assertTrue((await self.start())["force"])
+        await self.finish({"success": True})
+        self.assertNotIn("force", await self.start(), "and only until it succeeds")
+
+    async def test_a_changing_file_after_a_restart_still_waits(self) -> None:
+        # A restart or a resume forgets the backoff, not the kind of error
+        self.f.error_kind, self.f.backoff = "busy", 0
+        await self.start()
+        before = time.time()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(self.f.backoff, CHANGED_RETRY)
+        self.assertGreaterEqual(self.f.retry_at, before + CHANGED_RETRY)
+
+    async def test_other_errors_after_a_changing_file_wait_their_own_time(self) -> None:
+        for error, kind, delay in (
+            (UNREACHABLE, "network", 30),
+            (
+                "Bisync critical error: googleapi: Error 403: rateLimitExceeded",
+                "rate",
+                120,
+            ),
+            ("Bisync critical error: something odd", "other", 60),
+        ):
+            with self.subTest(kind=kind):
+                self.f.error_kind, self.f.backoff = "changing", CHANGED_MAX_BACKOFF
+                await self.start()
+                await self.finish(self.failed_job(error))
+                self.assertEqual(self.f.error_kind, kind)
+                self.assertEqual(self.f.backoff, delay)
+
     async def test_auth_and_lock_errors_are_not_hidden_by_resync_footer(self) -> None:
         await self.start()
         await self.finish(
@@ -712,6 +788,43 @@ class SyncHandling(SchedulerJobs):
         self.assertFalse(self.d._folder_due(self.f, due + 1))
         self.assertEqual(self.d._folder_due_at(self.f, due + 1), due + DEBOUNCE)
         self.assertTrue(self.d._folder_due(self.f, due + DEBOUNCE))
+
+    async def test_a_long_retry_waits_for_edits_to_settle_too(self) -> None:
+        # Edits began long before the retry: the most it waits counts from the retry
+        self.f.error_kind, self.f.backoff = "busy", 20
+        self.d._mark_folder_dirty(self.f, time.time())
+        await self.start()
+        await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
+        self.assertEqual(self.f.backoff, 40)
+        due = self.f.retry_at
+        self.d._mark_folder_dirty(self.f, due - 1)  # still typing when it falls due
+        self.assertFalse(self.d._folder_due(self.f, due))
+        self.assertEqual(self.d._folder_due_at(self.f, due), due - 1 + DEBOUNCE)
+        self.assertTrue(self.d._folder_due(self.f, due - 1 + DEBOUNCE))
+        for t in range(0, int(MAX_DIRTY_WAIT), 2):
+            self.d._mark_folder_dirty(self.f, due + t)
+        self.assertFalse(self.d._folder_due(self.f, due + MAX_DIRTY_WAIT - 1))
+        self.assertEqual(self.d._folder_due_at(self.f, due), due + MAX_DIRTY_WAIT)
+        self.assertTrue(self.d._folder_due(self.f, due + MAX_DIRTY_WAIT))
+
+    async def test_sync_now_during_a_sync_runs_again_at_once(self) -> None:
+        await self.start()
+        self.d._mark_folder_dirty(self.f, time.time())  # what the user just changed
+        await self.d.cmd_sync_now({"id": "a"})
+        self.assertTrue(self.f.rerun)
+        await self.finish({"success": True})
+        self.assertTrue(self.d._folder_due(self.f, time.time()))
+
+    async def test_resolving_a_folder_does_not_wait_for_edits_to_settle(self) -> None:
+        for action in ("resync", "force", "dismiss"):
+            with self.subTest(action=action):
+                self.f.initialized, self.f.resync_reason = True, ""
+                self.f.force_next = False
+                self.d._folder_attention(self.f, "safety", "Check both copies")
+                self.d._mark_folder_dirty(self.f, time.time())
+                await self.d.cmd_resolve({"id": "a", "action": action})
+                self.assertTrue(self.d._folder_due(self.f, time.time()))
+                self.f.dirty_since = 0
 
     async def test_a_pending_resync_waits_for_edits_to_settle(self) -> None:
         now = time.time()
@@ -1272,6 +1385,18 @@ class ListingBackup(unittest.TestCase):
                 (work / "Cloud_..l_a.path1.lst-old").read_text(), "listing 1"
             )
         with tempfile.TemporaryDirectory(prefix="gl-") as directory:
+            # A pair left by an earlier failure, while this sync kept its listings
+            work = Path(directory)
+            for n in (1, 2):
+                (work / f"s.path{n}.lst-err").write_text("long ago")
+                (work / f"s.path{n}.lst").write_text("current")
+            self.assertFalse(_offer_recover_backup(work))
+            for n in (1, 2):
+                (work / f"s.path{n}.lst").unlink()
+            (work / "s.path2.lst-err").rename(work / "t.path2.lst-err")
+            self.assertFalse(_offer_recover_backup(work), "not one pair")
+            self.assertEqual(list(work.glob("*.lst-old")), [])
+        with tempfile.TemporaryDirectory(prefix="gl-") as directory:
             work = Path(directory)
             (work / "s.path1.lst-err").write_text("half a pair")
             self.assertFalse(_offer_recover_backup(work))
@@ -1451,6 +1576,24 @@ class RealBisyncRecovery(RecoverySandbox):
         self.assertEqual((self.cloud / "big.bin").read_bytes(), latest)
         self.assertEqual(big.read_bytes(), latest)
         self.assert_no_conflict_copies()
+
+    async def test_a_file_uploaded_before_the_failure_and_edited_again_keeps_both(
+        self,
+    ) -> None:
+        # bisync keeps no record of what an aborted sync did copy: to the retry, a file that
+        # went up then and was saved again since has changed on both sides. Nothing is lost,
+        # and the user is told, as after a connection lost mid-sync
+        (self.local / "0.md").write_text("first edit\n")
+        await self.save_mid_upload(self.local / "big.bin")
+        self.assertEqual((self.cloud / "0.md").read_text(), "first edit\n")
+        (self.local / "0.md").write_text("second edit\n")
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assertFalse(self.f.run_resync)
+        for directory in (self.local, self.cloud):
+            self.assertEqual((directory / "0.md").read_text(), "second edit\n")
+            self.assertEqual((directory / "0.conflict1.md").read_text(), "first edit\n")
+        self.assertEqual(self.state()["conflicts"], ["0.conflict1.md"])
 
     async def test_cloud_copy_removed_by_a_failed_upload_never_costs_the_file(
         self,

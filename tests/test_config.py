@@ -334,6 +334,41 @@ class PathTests(unittest.TestCase):
             "ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings",
         ):
             self.assertIsNone(_changed_under_sync(other), other)
+        # Only what the errors say: other lines list file names, which can say anything
+        self.assertIsNone(
+            _changed_under_sync(
+                "INFO  : notes/why corrupted on transfer.md: Copied (new)\n"
+                "ERROR : a.md: Failed to copy: permission denied\n"
+                "ERROR : Bisync aborted. Must run --resync to recover."
+            )
+        )
+        # The job's own error counts as one, prefix or not
+        self.assertEqual(
+            _changed_under_sync("", "Bisync critical error: corrupted on transfer: x"),
+            "",
+        )
+
+    def test_other_error_beside_a_changed_file(self) -> None:
+        from guac.daemon import _other_sync_error
+
+        changed = (
+            "2026/12/13 13:23:33 ERROR : data.json: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:23:33 INFO  : data.json: Removing failed copy\n"
+            "2026/12/13 13:23:40 ERROR : Drive root 'Notes': not deleting files as there were IO errors\n"
+            "2026/12/13 13:23:40 ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
+            "2026/12/13 13:23:40 ERROR : Bisync aborted. Must run --resync to recover."
+        )
+        self.assertEqual(_other_sync_error(changed, "bisync aborted"), "")
+        self.assertEqual(
+            _other_sync_error(
+                "ERROR : a.md: Failed to copy: permission denied\n" + changed
+            ),
+            "a.md: Failed to copy: permission denied",
+        )
+        self.assertEqual(
+            _other_sync_error(changed, "Bisync critical error: context canceled"),
+            "Bisync critical error: context canceled",
+        )
 
     def test_sync_speed(self) -> None:
         from guac.daemon import _stats_speed

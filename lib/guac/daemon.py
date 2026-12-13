@@ -185,6 +185,7 @@ class Folder:
     run_resync: bool = (
         False  # the running job's mode, independent of later filter edits
     )
+    run_forced: bool = False  # the running job applies a safety stop ("Sync anyway")
     recovery_attempted: bool = False  # cleared only after an ordinary sync succeeds
     force_next: bool = False
     conflicts: list[str] = field(default_factory=list)
@@ -452,14 +453,24 @@ def _transient_failure(text: str) -> str:
     return kind if kind in ("rate", "network") else ""
 
 
+# The log level opens the line, after the date and time if any: a file name can say anything
+_ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
+_CHANGED_PHRASES = ("corrupted on transfer", "source file is being updated")
 _CHANGED_FILE_RE = re.compile(
-    r"ERROR\s*:\s*(?!Bisync )(\S.*?): (?:Failed to copy: )?"
+    r"(?!Bisync )(\S.*?): (?:Failed to copy: )?"
     r"(?:corrupted on transfer|can't copy - source file is being updated)"
 )
 _PARTIAL_SUFFIX_RE = re.compile(r"\.[0-9a-f]{8}\.partial$")
 
 
-def _changed_under_sync(text: str) -> str | None:
+def _sync_errors(text: str, err: str) -> list[str]:
+    """What a failed sync's errors say: its job's error, then the ERROR lines of its output
+    without their prefix. The other lines list file names, which can hold any words."""
+    lines = [l.strip() for l in err.splitlines() if l.strip()]
+    return lines + [m.group(1).strip() for m in _ERROR_LINE_RE.finditer(text)]
+
+
+def _changed_under_sync(text: str, err: str = "") -> str | None:
     """The file a sync failed on because it was saved again while being copied: "" when the
     output doesn't name it, None when no file changed that way.
 
@@ -470,11 +481,28 @@ def _changed_under_sync(text: str) -> str | None:
     _start_sync) each one fails with "not deleting files as there were IO errors", which is
     then all the critical line says: the cause is only in the output before it.
     """
-    low = text.lower()
-    if "corrupted on transfer" not in low and "source file is being updated" not in low:
+    errors = _sync_errors(text, err)
+    if not any(p in e.lower() for e in errors for p in _CHANGED_PHRASES):
         return None
-    m = _CHANGED_FILE_RE.search(text)
-    return _PARTIAL_SUFFIX_RE.sub("", m.group(1).strip()) if m else ""
+    for e in errors:
+        if m := _CHANGED_FILE_RE.match(e):
+            return _PARTIAL_SUFFIX_RE.sub("", m.group(1).strip())
+    return ""
+
+
+def _other_sync_error(text: str, err: str = "") -> str:
+    """The first error of a failed sync that isn't a file changing under it, nor what follows
+    from one ("" when there is none): a file that couldn't be read fails the same sync."""
+    for e in _sync_errors(text, err):
+        low = e.lower()
+        if (
+            any(p in low for p in _CHANGED_PHRASES)
+            or "as there were io errors" in low
+            or low.startswith("bisync aborted")
+        ):
+            continue
+        return e
+    return ""
 
 
 def _offer_recover_backup(workdir: Path) -> bool:
@@ -485,11 +513,16 @@ def _offer_recover_backup(workdir: Path) -> bool:
     next one with "cannot find prior listings", which only a resync gets past. When the sync
     only met a file changing under it, the listings it set aside are the last good state, and
     bisync checks the pair agrees before reverting to it, as it does with its own backup.
+
+    Only a pair this sync set aside: then its listings are gone, and the renaming replaced any
+    pair left by an earlier failure. Call it only after a sync that said "must run --resync".
     """
-    if any(workdir.glob("*.lst-old")):
+    if any(workdir.glob("*.lst-old")) or any(workdir.glob("*.path[12].lst")):
         return False
     pair = sorted(workdir.glob("*.path[12].lst-err"))
-    if len(pair) != 2:
+    if len(pair) != 2 or {p.name.replace(".path2.", ".path1.") for p in pair} != {
+        pair[0].name
+    }:
         return False
     for err in pair:
         old = err.with_name(err.name.removesuffix("-err") + "-old")
@@ -1452,29 +1485,39 @@ class Daemon:
             return False
         if f.retry_at > now:
             return False
-        if not f.initialized or f.force_next:
-            return True
-        if f.resync_reason or f.dirty_since:
+        if f.dirty_since:
             # Local edits coming in hold back any sync, even one that fell due or is a retry,
-            # until they settle (MAX_DIRTY_WAIT at most): a file saved mid-copy would fail it
-            return not f.dirty_since or (
-                now - f.last_event >= DEBOUNCE or now - f.dirty_since >= MAX_DIRTY_WAIT
-            )
+            # until they settle: a file saved mid-copy would fail it
+            return now >= self._settled_at(f)
+        if not f.initialized or f.resync_reason or f.force_next:
+            return True
         return now >= f.next_due
 
     def _folder_due_at(self, f: Folder, now: float) -> float:
         """When _folder_due turns true for f if nothing else changes (inf: not by itself)."""
         if self._folder_blocked(f) or f.remote not in self.remotes:
             return float("inf")
-        if not f.initialized or f.force_next:
-            at = now
-        elif f.dirty_since:
-            at = min(f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
-        elif f.resync_reason:
+        if f.dirty_since:
+            at = self._settled_at(f)
+        elif not f.initialized or f.resync_reason or f.force_next:
             at = now
         else:
             at = f.next_due
         return max(at, f.retry_at)
+
+    @staticmethod
+    def _settled_at(f: Folder) -> float:
+        """When f's local edits count as settled: DEBOUNCE after the last one, and never more
+        than MAX_DIRTY_WAIT after they began, or after the retry they waited for fell due."""
+        return min(
+            f.last_event + DEBOUNCE, max(f.dirty_since, f.retry_at) + MAX_DIRTY_WAIT
+        )
+
+    @staticmethod
+    def _skip_settling(f: Folder) -> None:
+        """The user asked for this sync: it doesn't wait for local edits to settle."""
+        if f.dirty_since:
+            f.last_event = min(f.last_event, time.time() - DEBOUNCE)
 
     def _scheduler_sleep(self, now: float) -> float:
         """How long the scheduler can sleep before a folder is due. Folders due but held back
@@ -1593,6 +1636,7 @@ class Daemon:
         if f.force_next:
             params["force"] = True
         f.run_resync = bool(params.get("resync"))
+        f.run_forced = bool(params.get("force"))
         if f.run_resync and f.resync_reason == "recover":
             # Survives an interruption or restart between the repair and the next sync.
             f.recovery_attempted = True
@@ -1741,6 +1785,8 @@ class Daemon:
                 f.dirty_since = now
                 f.last_event = now + FOLLOWUP_DEBOUNCE - DEBOUNCE
                 f.followup_only = True
+            if rerun:
+                self._skip_settling(f)
             self._ensure_watching(f)
             log.info(
                 "sync %s done: %d change(s)%s",
@@ -1761,7 +1807,7 @@ class Daemon:
             blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
             transient = _transient_failure(blob)
             # The whole output: the cause often comes long before the critical line
-            changed = _changed_under_sync(err + "\n" + text)
+            changed = _changed_under_sync(text, err)
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
@@ -1835,32 +1881,43 @@ class Daemon:
                     # the edits settle, an ordinary sync takes the newer copy over, --recover
                     # restoring the listings set aside. A resync now would meet the same edits
                     # mid-copy and fail as a repair. A resync that met them stays pending.
-                    if not was_resync:
+                    if not was_resync and "must run --resync" in blob:
+                        # Not awaited: until this result is recorded, nothing may start
+                        # another sync of the folder, which would read these listings
                         try:
-                            if await self.fs(
-                                _offer_recover_backup,
-                                paths.bisync_dir(f.id),
-                                timeout=10,
-                            ):
+                            if _offer_recover_backup(paths.bisync_dir(f.id)):
                                 log.info(
                                     "sync %s: its set-aside listings are the backup to recover from",
                                     f.id,
                                 )
-                        except (OSError, asyncio.TimeoutError) as e:
+                        except OSError as e:
                             log.warning(
                                 "sync %s: could not keep a listing backup: %s", f.id, e
                             )
+                    # "Sync anyway" still applies once the edits settle
+                    f.force_next = f.force_next or f.run_forced
+                    other = _other_sync_error(text, err)
                     # Counted by its own kind: a backoff left by a network outage isn't a streak
                     streak = f.error_kind in ("busy", "changing")
                     stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
-                    f.backoff = (
-                        min(f.backoff * 2, CHANGED_MAX_BACKOFF)
-                        if streak
-                        else CHANGED_RETRY
-                    )
+                    if other:
+                        # Something else failed too: say so, and wait as for any error
+                        f.backoff = min(
+                            max(f.backoff * 2 if f.error_kind == "other" else 0, 60.0),
+                            1800.0,
+                        )
+                    elif streak:
+                        # A restart or a resume forgets the backoff, not the streak
+                        f.backoff = min(
+                            max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
+                        )
+                    else:
+                        f.backoff = CHANGED_RETRY
                     f.retry_at = now + f.backoff
                     name = f" ({util.neutralize_controls(changed)})" if changed else ""
-                    if stuck:
+                    if other:
+                        f.error, f.error_kind = util.clean_error(other), "other"
+                    elif stuck:
                         # Still at the longest wait, some ten minutes on: a file never quiet, or
                         # a cloud that changes what it stores. Waiting won't fix either
                         f.error = (
@@ -1904,6 +1961,9 @@ class Daemon:
                     # a transfer sets the listings aside, and --recover puts them back on the
                     # next ordinary sync. A resync would bring back files deleted since the
                     # last sync. Should the backups be gone, that sync says so and repairs.
+                    if f.error_kind in ("busy", "changing"):
+                        # The waits for a changing file aren't this error's to double
+                        f.backoff = 0
                     if kind == "rate":
                         f.backoff = min(max(f.backoff * 2, 120.0), 1800.0)
                         detail = self._shared_client_note(f.remote) or detail
@@ -3284,8 +3344,7 @@ class Daemon:
         waiting for local edits to settle."""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
         f.error = f.error_kind = ""
-        if f.dirty_since:
-            f.last_event = min(f.last_event, time.time() - DEBOUNCE)
+        self._skip_settling(f)
         self._ensure_watching(f)
 
     def _catch_up_folders(self) -> int:
@@ -3488,6 +3547,7 @@ class Daemon:
             f.force_next = False
         f.attention = f.attention_code = f.error = f.error_kind = ""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
+        self._skip_settling(f)
         self._persist_folder(f)
         self.wake()
         self.mark()
