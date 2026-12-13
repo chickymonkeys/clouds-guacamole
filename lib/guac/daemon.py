@@ -30,7 +30,6 @@ import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +71,6 @@ BISYNC_RETRY_SLEEP = 5.0  # and how long it lets the file settle before each
 # command line does. bisync's retries clear the errors of those stats only (rclone 1.76), while
 # a sync checks its own before deleting: in any other group no retry could ever succeed.
 SYNC_STATS_GROUP = "global_stats"
-FINISH_COPY_MAX_SIZE = 64 << 20  # larger files a stopped sync copied are left to bisync
 MOUNT_TIMEOUT = 90.0
 MAX_WATCH_DIRS = 100000
 MAX_BROWSE_ENTRIES = 2000
@@ -461,37 +459,6 @@ def _transient_failure(text: str) -> str:
     critical = "\n".join(l for l in text.splitlines() if "critical error" in l.lower())
     kind = util.classify_error(critical) if critical else "other"
     return kind if kind in ("rate", "network") else ""
-
-
-def _stat_entry(path: str) -> bisync.Entry | None:
-    """A local file's size and modification time, as bisync lists them; None for anything
-    but a file."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return bisync.Entry(st.st_size, st.st_mtime_ns) if os.path.isfile(path) else None
-
-
-_RFC3339_RE = re.compile(r"^(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
-
-
-def _rc_entry(res: dict[str, Any]) -> bisync.Entry | None:
-    """A cloud file's size and modification time from operations/stat; None for anything but
-    a file, or a time that doesn't read."""
-    item = res.get("item")
-    if not isinstance(item, dict) or item.get("IsDir"):
-        return None
-    m = _RFC3339_RE.match(str(item.get("ModTime", "")))
-    if not m:
-        return None
-    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
-    try:
-        when = datetime.fromisoformat(m.group(1) + zone)
-    except ValueError:
-        return None
-    frac = int((m.group(2) or "0").ljust(9, "0"))
-    return bisync.Entry(int(item.get("Size", -1)), int(when.timestamp()) * 10**9 + frac)
 
 
 def _stats_speed(stats: dict[str, Any]) -> int:
@@ -1604,7 +1571,9 @@ class Daemon:
         worker = await self._start_worker(f)
         try:
             if not f.run_resync:
-                await self._finish_copies(f, worker.rcc, params["path1"], link)
+                await self._finish_copies(
+                    f, worker.rcc, params["path1"], link, params["backupDir2"]
+                )
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
         except Exception:
             await self._stop_worker(f.id)
@@ -1954,84 +1923,27 @@ class Daemon:
             log.warning("sync %s: could not restore its listings: %s", f.id, e)
 
     async def _finish_copies(
-        self, f: Folder, rcc: RcClient, cloud: str, local: str
+        self, f: Folder, rcc: RcClient, cloud: str, local: str, backup: str
     ) -> None:
-        """Finish what a sync that stopped had copied, wherever the file was saved again since
-        on the side it came from.
+        """See bisync.finish_copies. Whatever goes wrong here is left to the sync itself."""
 
-        The next sync compares with the listings from before the stopped one, so it finds such
-        a file changed on both sides and keeps both versions, one as a conflict copy, though
-        one is only this device's own earlier version. Copied over first, both sides are the
-        same, which bisync takes as agreed. Only while the other side still holds exactly what
-        was copied: changed in any other way (another device saved the file meanwhile) it's a
-        real conflict, and bisync keeps both. Whatever fails here is left to bisync.
-        """
+        async def rc(method: str, params: dict[str, Any], timeout: float) -> Any:
+            return await self.rc(method, params, timeout=timeout, client=rcc)
+
+        async def in_thread(fn: Callable, *args: Any) -> Any:
+            return await self.fs(fn, *args, timeout=30)
+
         try:
-            copies = await self.fs(
-                bisync.unfinished_copies, paths.bisync_dir(f.id), timeout=30
-            )
-            if not copies:
-                return
-            info = await self.rc(
-                "operations/fsinfo", {"fs": cloud}, timeout=30, client=rcc
-            )
-            # A cloud keeping no modification times (or keeping them coarsely) can't tell
-            # this device's copy from another's
-            window = int(info.get("Precision") or 0)
-            if not 0 < window <= 10**9:
-                return
-            for c in copies:
-                if c.entry.size > FINISH_COPY_MAX_SIZE:
-                    continue
-                here = await self.fs(
-                    _stat_entry, os.path.join(local, c.name), timeout=10
+            for name in await bisync.finish_copies(
+                paths.bisync_dir(f.id), cloud, local, backup, rc, in_thread
+            ):
+                log.info(
+                    "sync %s: finished copying %s, saved again since",
+                    f.id,
+                    util.neutralize_controls(name),
                 )
-                there = _rc_entry(
-                    await self.rc(
-                        "operations/stat",
-                        {"fs": cloud, "remote": c.name},
-                        timeout=30,
-                        client=rcc,
-                    )
-                )
-                src, dst = (here, there) if c.upload else (there, here)
-                if src is None or bisync.same_version(src, c.entry, window):
-                    continue  # not saved again since
-                if not bisync.same_version(dst, c.entry, window):
-                    continue  # not copied, or changed since by someone else
-                ends = [(local, c.name), (cloud, c.name)]
-                (src_fs, src_name), (dst_fs, dst_name) = (
-                    ends if c.upload else ends[::-1]
-                )
-                try:
-                    await self.rc(
-                        "operations/copyfile",
-                        {
-                            "srcFs": src_fs,
-                            "srcRemote": src_name,
-                            "dstFs": dst_fs,
-                            "dstRemote": dst_name,
-                        },
-                        timeout=300,
-                        client=rcc,
-                    )
-                    log.info(
-                        "sync %s: finished copying %s, saved again since",
-                        f.id,
-                        util.neutralize_controls(c.name),
-                    )
-                except (RcError, asyncio.TimeoutError) as e:
-                    # Saved yet again mid-copy, most likely: bisync sorts it out
-                    log.info(
-                        "sync %s: could not finish copying %s: %s",
-                        f.id,
-                        util.neutralize_controls(c.name),
-                        e,
-                    )
-        except (RcError, OSError, ValueError, asyncio.TimeoutError) as e:
-            log.warning(
-                "sync %s: could not finish the copies of the last one: %s", f.id, e
-            )
+        except Exception:
+            log.exception("sync %s: could not finish the copies of the last one", f.id)
 
     def _keep_changes_waiting(self, f: Folder) -> None:
         """A sync that didn't finish may not have carried the edits it set out with."""

@@ -8,9 +8,12 @@ A sync that aborts renames the listings to *.lst-err, so the next one can't run 
 
 import os
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+from .rc import RcError
 
 # The log level opens the line, after the date and time if any: a file name can say anything
 _ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
@@ -82,8 +85,10 @@ def restore_listings(workdir: Path) -> bool:
     its backup instead, which is the state one sync earlier: every file that sync changed
     looks changed again, and one edited since on either side becomes a conflict copy.
 
-    Listings rewritten before the abort (bisync aborts after updating them when they don't
-    agree) are newer than the new listings that sync made: those are left to --recover.
+    Only when the sync's new listings are still there, newer than those it set aside: bisync
+    removes them once it has rewritten the listings, before checking that those agree, and a
+    sync that stopped before listing hardly set anything aside. Anything else is left to
+    --recover.
     """
     if _pairs(workdir, ".lst"):
         return False
@@ -92,7 +97,7 @@ def restore_listings(workdir: Path) -> bool:
         return False
     name, pair = next(iter(aside.items()))
     began = _pairs(workdir, ".lst-new").get(name)
-    if began and max(p.stat().st_mtime for p in pair) >= min(
+    if not began or max(p.stat().st_mtime for p in pair) >= min(
         p.stat().st_mtime for p in began
     ):
         return False
@@ -189,7 +194,7 @@ def unfinished_copies(workdir: Path, limit: int = 200) -> list[Echo]:
     Such a sync leaves its new listings behind (a finished one removes them), newer than the
     listings it started from. Every file changed on one side only between the two was to be
     copied to the other side. Those it did copy now look changed on both sides to the next
-    sync, and become a conflict copy once saved again: see Daemon._finish_copies. Files
+    sync, and become a conflict copy once saved again: see finish_copies. Files
     changed on both sides were conflicts already, and are left to bisync.
     """
     current, began = _pairs(workdir, ".lst"), _pairs(workdir, ".lst-new")
@@ -224,3 +229,98 @@ def same_version(a: Entry | None, b: Entry | None, window_ns: int) -> bool:
         and a.size == b.size
         and abs(a.mtime_ns - b.mtime_ns) <= window_ns
     )
+
+
+def stat_entry(path: str) -> Entry | None:
+    """A local file's size and modification time, as bisync lists them; None for anything
+    but a file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return Entry(st.st_size, st.st_mtime_ns) if os.path.isfile(path) else None
+
+
+_RFC3339_RE = re.compile(r"^(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
+
+
+def rc_entry(res: dict[str, Any]) -> Entry | None:
+    """A cloud file's size and modification time from operations/stat; None for anything but
+    a file, or a time that doesn't read."""
+    item = res.get("item")
+    if not isinstance(item, dict) or item.get("IsDir"):
+        return None
+    m = _RFC3339_RE.match(str(item.get("ModTime", "")))
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        when = datetime.fromisoformat(m.group(1) + zone)
+    except ValueError:
+        return None
+    frac = int((m.group(2) or "0").ljust(9, "0"))
+    return Entry(int(item.get("Size", -1)), int(when.timestamp()) * 10**9 + frac)
+
+
+FINISH_COPY_MAX_SIZE = 64 << 20  # larger files a stopped sync copied are left to bisync
+
+
+async def finish_copies(
+    workdir: Path,
+    cloud: str,
+    local: str,
+    local_backup: str,
+    rc: Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]],
+    in_thread: Callable[..., Awaitable[Any]],
+) -> list[str]:
+    """Finish what a sync that stopped had copied, wherever the file was saved again since on
+    the side it came from. What it copied, by name.
+
+    The next sync compares with the listings from before the stopped one, so it finds such a
+    file changed on both sides and keeps both versions, one as a conflict copy, though one is
+    only this device's own earlier version. Copied over first, both sides are the same, which
+    bisync takes as agreed. Only while the other side still holds exactly what was copied:
+    changed in any other way (another device saved the file meanwhile) it's a real conflict,
+    and bisync keeps both. A local file replaced goes to local_backup, as in a sync. A copy
+    that fails is left to bisync.
+    """
+    copies = await in_thread(unfinished_copies, workdir)
+    if not copies:
+        return []
+    # A cloud keeping no modification times (or keeping them coarsely) can't tell this
+    # device's copy from another's
+    window = int(
+        (await rc("operations/fsinfo", {"fs": cloud}, 30)).get("Precision") or 0
+    )
+    if not 0 < window <= 10**9:
+        return []
+    done = []
+    for c in copies:
+        if c.entry.size > FINISH_COPY_MAX_SIZE:
+            continue
+        here = await in_thread(stat_entry, os.path.join(local, c.name))
+        there = rc_entry(
+            await rc("operations/stat", {"fs": cloud, "remote": c.name}, 30)
+        )
+        src, dst = (here, there) if c.upload else (there, here)
+        if src is None or same_version(src, c.entry, window):
+            continue  # not saved again since
+        if not same_version(dst, c.entry, window):
+            continue  # not copied, or changed since by someone else
+        params: dict[str, Any] = {"srcFs": local, "dstFs": cloud}
+        if not c.upload:
+            params = {
+                "srcFs": cloud,
+                "dstFs": local,
+                "_config": {"BackupDir": local_backup},
+            }
+        try:
+            await rc(
+                "operations/copyfile",
+                {**params, "srcRemote": c.name, "dstRemote": c.name},
+                300,
+            )
+        except RcError:
+            continue  # saved yet again mid-copy, most likely
+        done.append(c.name)
+    return done

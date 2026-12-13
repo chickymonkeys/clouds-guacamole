@@ -16,12 +16,12 @@ from guac.bisync import (
     Entry,
     changed_under_sync,
     other_sync_error,
+    rc_entry,
     read_listing,
     restore_listings,
     same_version,
     unfinished_copies,
 )
-from guac.daemon import _rc_entry
 
 HEADER = "# bisync listing v1 from 2026-12-13T12:00:00.000000000+0100\n"
 
@@ -152,13 +152,13 @@ class Listings(unittest.TestCase):
         self.assertFalse(same_version(a, Entry(6, 1_000_000_000), 1_000_000))
         self.assertFalse(same_version(a, None, 1_000_000))
 
-    def test_rc_entry(self) -> None:
+    def testrc_entry(self) -> None:
         item = {"Size": 5, "ModTime": "2026-12-13T12:00:00.123456789+01:00"}
-        self.assertEqual(_rc_entry({"item": item}), Entry(5, 1797159600123456789))
+        self.assertEqual(rc_entry({"item": item}), Entry(5, 1797159600123456789))
         item["ModTime"] = "2026-12-13T11:00:00.5Z"
-        self.assertEqual(_rc_entry({"item": item}), Entry(5, 1797159600500000000))
-        self.assertIsNone(_rc_entry({"item": None}))
-        self.assertIsNone(_rc_entry({"item": {**item, "IsDir": True}}))
+        self.assertEqual(rc_entry({"item": item}), Entry(5, 1797159600500000000))
+        self.assertIsNone(rc_entry({"item": None}))
+        self.assertIsNone(rc_entry({"item": {**item, "IsDir": True}}))
 
     def pairs(
         self,
@@ -249,11 +249,12 @@ class ListingRestore(unittest.TestCase):
         self.assertEqual(list(self.work.glob("*.lst-err")), [])
         self.assertFalse(restore_listings(self.work), "nothing set aside any more")
 
-    def test_also_with_no_new_listings(self) -> None:
-        # Aborted before it listed: what it set aside is still all there was
+    def test_not_without_new_listings(self) -> None:
+        # bisync removes them once it has rewritten the listings, before checking those agree
         for n in (1, 2):
             write(self.work / f"s.path{n}.lst-err", line("x", 1))
-        self.assertTrue(restore_listings(self.work))
+        self.assertFalse(restore_listings(self.work))
+        self.assertEqual(len(list(self.work.glob("*.lst-err"))), 2)
 
     def test_listings_rewritten_before_the_abort_stay_aside(self) -> None:
         for n in (1, 2):

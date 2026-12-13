@@ -411,15 +411,19 @@ class FailureTransitions(MockedJobs):
 
     async def test_a_stopped_sync_carries_on_from_where_it_began(self) -> None:
         work = paths.ensure_private_dir(paths.bisync_dir("a"))
+        long_ago = time.time() - 60
         for n in (1, 2):
             (work / f"s.path{n}.lst-err").write_text(f"listing {n}")
+            os.utime(work / f"s.path{n}.lst-err", (long_ago, long_ago))
+            (work / f"s.path{n}.lst-new").write_text("as the sync began")
         await self.start()
         # Recorded before anything else runs: a sync started meanwhile would read them
         with patch.object(self.d, "fs", AsyncMock()) as fs:
             await self.finish(self.failed_job("bisync aborted", CHANGED_MID_COPY))
         fs.assert_not_awaited()
         self.assertEqual(
-            sorted(p.name for p in work.iterdir()), ["s.path1.lst", "s.path2.lst"]
+            sorted(p.name for p in work.glob("*.lst*")),
+            ["s.path1.lst", "s.path1.lst-new", "s.path2.lst", "s.path2.lst-new"],
         )
         # And after a connection lost mid-sync
         for n in (1, 2):
@@ -1604,6 +1608,41 @@ class RealBisyncRecovery(RecoverySandbox):
         self.assert_both_sides("0.md", "my second edit\n")
         self.assert_both_sides("0.conflict1.md", "their edit\n")
         self.assertEqual(self.state()["conflicts"], ["0.conflict1.md"])
+
+    async def test_a_file_brought_down_before_the_stop_and_changed_again_in_the_cloud(
+        self,
+    ) -> None:
+        # Another device saved it twice: once before the stopped sync brought it down. That
+        # sync stopped downloading another file it kept saving (bisync uploads first, and
+        # stops at the first direction that fails)
+        (self.cloud / "0.md").write_text("their first edit\n")
+        await self.save_mid_upload(self.cloud / "big.bin", every_try=True)
+        self.assertEqual((self.local / "0.md").read_text(), "their first edit\n")
+        (self.cloud / "0.md").write_text("their second edit\n")
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        self.assert_both_sides("0.md", "their second edit\n")
+        self.assert_no_conflict_copies()
+        kept = [p.read_text() for p in paths.backup_dir("a").rglob("0.md")]
+        self.assertEqual(kept, ["their first edit\n"], "the local file it replaced")
+
+    async def test_a_copy_that_fails_before_the_sync_is_left_to_bisync(self) -> None:
+        (self.local / "0.md").write_text("first edit\n")
+        await self.save_mid_upload(self.local / "big.bin", every_try=True)
+        (self.local / "0.md").write_text("second edit\n")
+        rc = self.d.rc
+
+        async def failing_copies(method: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "operations/copyfile":
+                raise RcError("corrupted on transfer: md5 hashes differ", 500)
+            return await rc(method, *args, **kwargs)
+
+        with patch.object(self.d, "rc", failing_copies):
+            await self.sync()
+        self.assertEqual(self.state()["state"], "synced", self.f.error)
+        # Both versions kept, the newer under the name
+        self.assert_both_sides("0.md", "second edit\n")
+        self.assert_both_sides("0.conflict1.md", "first edit\n")
 
     async def test_cloud_copy_removed_by_a_failed_upload_never_costs_the_file(
         self,
