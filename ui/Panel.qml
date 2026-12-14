@@ -85,7 +85,9 @@ Panel {
           fontFamily: root.fontFamily
           active: service.statusState === "online"
           offline: service.workOffline
-          busy: service.busy
+          // Only while files move: a sync of every folder every few minutes would otherwise
+          // keep it spinning most of the day for syncs that find nothing to copy
+          busy: service.moving
           attention: service.attention
         }
       }

@@ -11,6 +11,13 @@ ShellRoot {
   property var calls: []
   property var checks: [
     function() {
+      truth(spinner.rotation > 0 && spinner.rotation % 30 === 0, "turns in steps, not smoothly: " + spinner.rotation)
+      spinner.spinning = false
+    },
+    function() {
+      equal(spinner.rotation, 0, "upright again once still")
+    },
+    function() {
       equal(Model.checkedShare({checks: 79161, expectedChecks: 158322}), 0.5)
       equal(Model.checkedShare({checks: 200000, expectedChecks: 158322}), 0.99)
       equal(Model.checkedPercent({checks: 200000, expectedChecks: 158322}), "99%")
@@ -135,8 +142,9 @@ ShellRoot {
       panelState(false, 2, {syncing: 1})
     },
     function() {
-      truth(service.busy, "files moving")
-      truth(heroGlyph() === null, "files moving online keep the ordinary cloud")
+      truth(service.busy, "a folder syncing")
+      truth(!service.moving, "with nothing copied yet the bar's spinner stays still")
+      truth(heroGlyph() === null, "syncing online keeps the ordinary cloud")
       equal(panel.headline, "Syncing…", "no total to measure against yet")
       panelState(false, 2, {syncing: 2}, {folders: [
         {id: "s", name: "Small", path: "s", local: "/s", state: "syncing", progress: {checks: 90, expectedChecks: 100}},
@@ -324,6 +332,10 @@ ShellRoot {
       service: stubService
       open: false
       animate: false
+    }
+    G.Spinner {
+      id: spinner
+      spinning: true
     }
     G.PanelContent {
       id: panel

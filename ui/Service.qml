@@ -70,7 +70,9 @@ Item {
     return parts.join(" · ")
   }
   readonly property bool hasDrives: drives.length > 0
-  readonly property bool busy: summary.syncing > 0 || transfers.count > 0 || summary.uploads > 0
+  // Files moving, as opposed to a sync that only checks: most syncs find nothing to copy
+  readonly property bool moving: transfers.count > 0 || summary.uploads > 0
+  readonly property bool busy: summary.syncing > 0 || moving
 
   // ---- transient feedback for the panel's status line
   property string lastAction: ""

@@ -34,24 +34,15 @@ Item {
     Behavior on opacity { NumberAnimation { duration: 150 } }
   }
 
-  Text {
+  Spinner {
     visible: root.busy
+    spinning: root.busy && root.animate
     anchors.centerIn: parent
     // In the corner while offline: over the cloud it would read as files moving
     anchors.horizontalCenterOffset: root.offline ? root.iconSize * 0.55 : 0
     anchors.verticalCenterOffset: root.offline ? root.iconSize * 0.3 : 0
-    text: "󰑐"
-    color: Commons.Color.accent
     font.family: root.fontFamily
     font.pixelSize: root.iconSize * (root.offline ? 0.5 : 0.8)
-    transformOrigin: Item.Center
-    RotationAnimation on rotation {
-      running: root.busy && root.animate
-      from: 0
-      to: 360
-      duration: 1100
-      loops: Animation.Infinite
-    }
   }
 
   Rectangle {

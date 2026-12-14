@@ -96,20 +96,12 @@ Item {
             font.pixelSize: Style.font.body
           }
 
-          Text {
+          Spinner {
             visible: root.busy
+            spinning: root.busy && root.animate
             anchors.centerIn: parent
-            text: "󰑐"
-            color: Commons.Color.accent
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
-            RotationAnimation on rotation {
-              running: root.busy && root.animate
-              from: 0
-              to: 360
-              duration: 1100
-              loops: Animation.Infinite
-            }
           }
         }
 

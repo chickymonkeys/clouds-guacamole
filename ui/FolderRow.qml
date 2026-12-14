@@ -120,20 +120,12 @@ CursorSurface {
           font.pixelSize: Style.font.body
         }
 
-        Text {
+        Spinner {
           visible: root.syncing
+          spinning: root.syncing && root.animate && root.visible
           anchors.centerIn: parent
-          text: "󰑐"
-          color: Commons.Color.accent
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          RotationAnimation on rotation {
-            running: root.syncing && root.animate && root.visible
-            from: 0
-            to: 360
-            duration: 1100
-            loops: Animation.Infinite
-          }
         }
       }
 
