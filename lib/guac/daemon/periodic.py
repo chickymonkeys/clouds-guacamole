@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from .. import config, filters, paths, recent, util
 from ..rc import RcError
 from .common import (
-    BACKUP_COUNT_TTL,
     LOCAL_RECENT_TTL,
     QUOTA_TTL,
     RECENT_LIMIT,
@@ -261,15 +260,13 @@ class PeriodicMixin(DaemonCore):
                         int(self.cfg.get("backup_days", 30)),
                         timeout=120,
                     )
-                    self._backups_due = True
-                if self._backups_due or now - self._backups_counted >= BACKUP_COUNT_TTL:
-                    self._backups_due, self._backups_counted = False, now
-                    count = await self.fs(
-                        _count_files, str(paths.backup_root()), timeout=20
-                    )
-                    if count != self.backup_files:
-                        self.backup_files = count
-                        self.mark()
+                # Cheap (a walk that stops at 10,000 files), and backups may change by hand
+                count = await self.fs(
+                    _count_files, str(paths.backup_root()), timeout=20
+                )
+                if count != self.backup_files:
+                    self.backup_files = count
+                    self.mark()
             except Exception:
                 log.exception("maintenance failed")
 

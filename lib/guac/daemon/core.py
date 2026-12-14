@@ -55,8 +55,6 @@ class DaemonCore:
         # and the sources whose files changed since: only those are scanned again
         self._recent_groups: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._recent_stale: set[str] = set()
-        self._backups_counted = 0.0
-        self._backups_due = True
         self.auth: dict[str, Any] = {
             "busy": False,
             "waiting": False,

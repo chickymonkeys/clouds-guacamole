@@ -2,7 +2,7 @@
 """What guacd leaves undone while nothing changes (no rclone needed).
 
 Every few minutes each folder kept local syncs, and almost every time nothing changed. What
-follows a sync must cost nothing then: no scan of the synced files, no count of the backups.
+follows a sync must cost nothing then: no scan of the synced files.
 """
 
 import sys
@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
 from guac import recent
-from guac.daemon import SyncWorker, common, periodic
+from guac.daemon import SyncWorker, common
 from guac.inotify import IN_CLOSE_WRITE, Event
 
 from tests.recovery_sandbox import MockedJobs
@@ -114,29 +114,6 @@ class IdleWork(MockedJobs):
         self.f.initialized = False
         await self.d._refresh_recent()
         self.assertEqual(self.shown(), [])
-
-    async def test_backups_are_counted_only_when_they_may_have_changed(self) -> None:
-        self.d.engine_state, self.d.online = "running", False
-        self.d._backups_pruned = time.time()
-        count = Mock(return_value=0)
-
-        async def loop_once() -> None:
-            self.d._stop.clear()
-            self.d._sleep = AsyncMock(side_effect=lambda _: self.d._stop.set())
-            await self.d._slow_loop()
-
-        with patch.object(periodic, "_count_files", count):
-            await loop_once()
-            self.assertEqual(count.call_count, 1, "once on start")
-            await self.sync({"success": True})
-            await loop_once()
-            self.assertEqual(count.call_count, 1, "a sync that copied nothing")
-            await self.sync({"success": True}, copied=1)
-            await loop_once()
-            self.assertEqual(count.call_count, 2)
-            self.d._backups_counted -= common.BACKUP_COUNT_TTL
-            await loop_once()
-            self.assertEqual(count.call_count, 3, "and now and then")
 
 
 if __name__ == "__main__":

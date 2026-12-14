@@ -633,7 +633,6 @@ class SyncingMixin(DaemonCore):
         # A sync that copied nothing changed no file: most of them, every few minutes
         if changes or not js.get("success"):
             self._recent_changed(f"folder:{f.id}", 1)
-            self._backups_due = True
         self.mark()
         self.wake()
 

@@ -23,8 +23,6 @@ QUOTA_TTL = 30 * 60
 RECENT_TTL = 60  # a mount's cache: opening a file through it sends no event
 # A local folder's files change only by an event or a sync that copies: this is a backstop
 LOCAL_RECENT_TTL = 30 * 60
-# Backups only grow by syncs that copy, and shrink by pruning: this too is a backstop
-BACKUP_COUNT_TTL = 10 * 60
 RECENT_LIMIT = 12
 MAX_SYNC_JOBS = 3  # folders syncing at once, each in its own rclone process
 DEBOUNCE = 4.0  # quiet time after a local change before syncing it
