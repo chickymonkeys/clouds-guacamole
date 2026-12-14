@@ -19,16 +19,16 @@ Panel {
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl("..")).replace(/^file:\/\//, "")).replace(/\/$/, "")
 
   // The theme has no green or amber, so these muted tones sit next to Commons.Color.urgent
-  readonly property color statusColor: service.statusState === "error" ? root.urgent
-                                       : (service.statusState === "online" ? "#6fa96f" : "#c9a24a")
+  readonly property color statusColor: root.service.statusState === "error" ? root.urgent
+                                       : (root.service.statusState === "online" ? "#6fa96f" : "#c9a24a")
 
   readonly property string barTooltipText: {
-    if (!service.connected) return "Clouds: " + (service.startError || "starting…")
-    if (service.actionFailed && service.lastError !== "") return "Clouds: " + service.lastError
-    if (!service.hasDrives) return "Clouds: click to connect a drive"
-    var t = "Clouds: " + service.statusText
-    if (service.transfers.count > 0 && service.transfers.speed > 0) t += " · " + Model.formatSpeed(service.transfers.speed)
-    if (service.summary.attention > 0) t += " · " + service.summary.attention + " need attention"
+    if (!root.service.connected) return "Clouds: " + (root.service.startError || "starting…")
+    if (root.service.actionFailed && root.service.lastError !== "") return "Clouds: " + root.service.lastError
+    if (!root.service.hasDrives) return "Clouds: click to connect a drive"
+    var t = "Clouds: " + root.service.statusText
+    if (root.service.transfers.count > 0 && root.service.transfers.speed > 0) t += " · " + Model.formatSpeed(root.service.transfers.speed)
+    if (root.service.summary.attention > 0) t += " · " + root.service.summary.attention + " need attention"
     return t
   }
 
@@ -36,15 +36,33 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: if (opened) {
-    service.touch()
-    content.resetScroll()
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    root.service.touch()
+    var view = root.panelView()
+    if (view) view.resetScroll()
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
+  // One connection to guacd for the widget on every screen: the plugin's service, which
+  // Omarchy starts once. A shell without it, or a preview with no bar, gets this widget's own,
+  // which stays idle while the shared one exists.
+  readonly property var sharedService: root.bar && root.bar.shell && typeof root.bar.shell.serviceFor === "function"
+                                       ? root.bar.shell.serviceFor("chickymonkeys.guacamole") : null
+  readonly property var service: sharedService || ownService
+
   Service {
-    id: service
-    settings: root.settings
-    pluginDir: root.pluginDir
+    id: ownService
+    pluginDir: root.sharedService ? "" : root.pluginDir
+  }
+
+  // The panel's content, built the first time the panel opens on this screen: null until then
+  function panelView() {
+    return panel.loadedContent ? panel.loadedContent.view : null
+  }
+
+  function openView(name) {
+    root.open()
+    var catcher = panel.ensureContent()
+    if (catcher) catcher.view.showView(name)
   }
 
   IpcHandler {
@@ -52,19 +70,13 @@ Panel {
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function add(): void {
-      root.open()
-      content.showView("add")
-    }
-    function settings(): void {
-      root.open()
-      content.showView("settings")
-    }
-    function syncAll(): string { service.syncNow(""); return "ok" }
-    function streamAll(): string { service.streamAll(true); return "ok" }
-    function workOffline(on: bool): string { service.setWorkOffline(on); return "ok" }
+    function add(): void { root.openView("add") }
+    function settings(): void { root.openView("settings") }
+    function syncAll(): string { root.service.syncNow(""); return "ok" }
+    function streamAll(): string { root.service.streamAll(true); return "ok" }
+    function workOffline(on: bool): string { root.service.setWorkOffline(on); return "ok" }
     function status(): string {
-      return JSON.stringify({ connected: service.connected, summary: service.summary, text: service.statusText })
+      return JSON.stringify({ connected: root.service.connected, summary: root.service.summary, text: root.service.statusText })
     }
   }
 
@@ -83,19 +95,19 @@ Panel {
           iconSize: Style.bar.iconFont
           color: root.statusColor
           fontFamily: root.fontFamily
-          active: service.statusState === "online"
-          offline: service.workOffline
+          active: root.service.statusState === "online"
+          offline: root.service.workOffline
           // Only while files move: a sync of every folder every few minutes would otherwise
           // keep it spinning most of the day for syncs that find nothing to copy
-          busy: service.moving
-          attention: service.attention
+          busy: root.service.moving
+          attention: root.service.attention
         }
       }
     }
 
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.RightButton) service.syncNow("")
-      else if (buttonCode === Qt.MiddleButton) service.toggleCloud()
+      if (buttonCode === Qt.RightButton) root.service.syncNow("")
+      else if (buttonCode === Qt.MiddleButton) root.service.toggleCloud()
       else root.toggle()
     }
   }
@@ -106,12 +118,15 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(430))
-    contentHeight: panel.fittedContentHeight(content.preferredHeight, Style.space(620))
+    contentHeight: panel.fittedContentHeight(root.panelView() ? root.panelView().preferredHeight : 0, Style.space(620))
 
-    PanelKeyCatcher {
+    // Built on first open, not on every screen at startup: built ahead, a panel on each screen
+    // would redo its rows for every state the daemon sends, opened or not
+    content: PanelKeyCatcher {
       id: keyCatcher
+      readonly property alias view: content
       anchors.fill: parent
       onCloseRequested: {
         if (content.currentView === "log") content.showView("settings")
@@ -125,15 +140,15 @@ Panel {
         var k = t.toLowerCase()
         if (k === "a") content.showView("add")
         else if (k === "s") content.showView("settings")
-        else if (k === "r") service.syncNow("")
-        else if (k === "m") service.toggleCloud()
-        else if (k === "o") service.openPath(service.cloudRoot)
+        else if (k === "r") root.service.syncNow("")
+        else if (k === "m") root.service.toggleCloud()
+        else if (k === "o") root.service.openPath(root.service.cloudRoot)
       }
 
       PanelContent {
         id: content
         anchors.fill: parent
-        service: service
+        service: root.service
         foreground: root.foreground
         urgent: root.urgent
         fontFamily: root.fontFamily

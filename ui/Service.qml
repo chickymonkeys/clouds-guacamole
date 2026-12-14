@@ -8,7 +8,6 @@ import Quickshell.Io
 Item {
   id: root
 
-  property var settings: ({})
   property string pluginDir: ""
   readonly property string cli: pluginDir + "/bin/guac"
   readonly property string home: String(Quickshell.env("HOME") || "")
@@ -297,6 +296,12 @@ Item {
     bridgeProc.running = true
   }
 
+  // A widget's own connection, once the plugin's shared one exists
+  function disconnect() {
+    reconnectTimer.stop()
+    bridgeProc.running = false
+  }
+
   function ensureDaemon() {
     if (ensureProc.running || pluginDir === "") return
     starting = true
@@ -335,7 +340,7 @@ Item {
     onExited: function(exitCode) {
       root._onSocketState(false)
       if (exitCode !== 0 && bridgeErr.text) root.startError = String(bridgeErr.text).trim()
-      if (!reconnectTimer.running) reconnectTimer.restart()
+      if (root.pluginDir !== "" && !reconnectTimer.running) reconnectTimer.restart()
     }
   }
 
@@ -378,5 +383,5 @@ Item {
   }
 
   Component.onCompleted: connectNow()
-  onPluginDirChanged: connectNow()
+  onPluginDirChanged: pluginDir === "" ? disconnect() : connectNow()
 }

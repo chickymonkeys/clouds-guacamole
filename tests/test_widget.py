@@ -40,13 +40,24 @@ class WidgetSource(unittest.TestCase):
 )
 class WidgetRecovery(unittest.TestCase):
     def test_existing_controls_and_visibility(self) -> None:
+        self._run_offscreen("recovery_widget.qml", "RECOVERY_WIDGET")
+
+    def test_bar_widget_shares_one_connection(self) -> None:
+        self._run_offscreen("panel_widget.qml", "PANEL_WIDGET")
+
+    def _run_offscreen(self, qml: str, marker: str) -> None:
         with tempfile.TemporaryDirectory(prefix="gw-") as directory:
             root = Path(directory)
             shell = root / "shell"
             shell.mkdir()
-            shutil.copy(REPO / "tests" / "recovery_widget.qml", shell / "shell.qml")
-            for name in ("Commons", "Ui"):
-                (shell / name).symlink_to(OMARCHY_SHELL / name)
+            shutil.copy(REPO / "tests" / qml, shell / "shell.qml")
+            (shell / "Commons").symlink_to(OMARCHY_SHELL / "Commons")
+            # Omarchy's own kit, but for the panel, which needs layer shell: a stand-in
+            ui = shell / "Ui"
+            ui.mkdir()
+            for path in (OMARCHY_SHELL / "Ui").iterdir():
+                stub = REPO / "tests" / "stub_ui" / path.name
+                (ui / path.name).symlink_to(stub if stub.exists() else path)
             (shell / "gui").symlink_to(REPO / "ui")
             runtime = root / "run"
             runtime.mkdir(mode=0o700)
@@ -75,8 +86,8 @@ class WidgetRecovery(unittest.TestCase):
             )
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
-            self.assertIn("RECOVERY_WIDGET_PASS", output, output)
-            self.assertNotIn("RECOVERY_WIDGET_FAIL", output, output)
+            self.assertIn(f"{marker}_PASS", output, output)
+            self.assertNotIn(f"{marker}_FAIL", output, output)
 
 
 if __name__ == "__main__":
