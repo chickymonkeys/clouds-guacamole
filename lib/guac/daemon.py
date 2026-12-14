@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, config, filters, paths, providers, recent, util
+from . import __version__, bisync, config, filters, paths, providers, recent, util
 from .inotify import (
     IN_CLOSE_WRITE,
     IN_CREATE,
@@ -61,6 +61,16 @@ FOLLOWUP_DEBOUNCE = 10.0  # changes seen while a sync ran (mostly its own writes
 MAX_DIRTY_WAIT = 30.0  # never hold local changes back longer than this
 SCHEDULER_MAX_SLEEP = 30.0  # the scheduler looks this often even with nothing due
 NETWORK_MAX_BACKOFF = 600.0  # longest wait between tries without a network
+CHANGED_RETRY = 10.0  # first wait after a file was saved again while a sync copied it
+CHANGED_MAX_BACKOFF = 300.0  # longest wait while a file keeps changing under every sync
+BISYNC_RETRIES = (
+    3  # copies bisync tries again within a sync, when a file was saved mid-copy
+)
+BISYNC_RETRY_SLEEP = 5.0  # and how long it lets the file settle before each
+# Each sync runs alone in its own rclone process, and in that process's global stats, as the
+# command line does. bisync's retries clear the errors of those stats only (rclone 1.76), while
+# a sync checks its own before deleting: in any other group no retry could ever succeed.
+SYNC_STATS_GROUP = "global_stats"
 MOUNT_TIMEOUT = 90.0
 MAX_WATCH_DIRS = 100000
 MAX_BROWSE_ENTRIES = 2000
@@ -91,7 +101,7 @@ _IGNORED_EVENT_RE = re.compile(
 )
 
 # Failures that pass by themselves: a folder waits them out, nobody has anything to do
-_WAITING_KINDS = ("network", "lock")
+_WAITING_KINDS = ("network", "lock", "busy")
 
 _SYSTEM_DIRS = [
     "/usr",
@@ -183,6 +193,7 @@ class Folder:
     run_resync: bool = (
         False  # the running job's mode, independent of later filter edits
     )
+    run_forced: bool = False  # the running job applies a safety stop ("Sync anyway")
     recovery_attempted: bool = False  # cleared only after an ordinary sync succeeds
     force_next: bool = False
     conflicts: list[str] = field(default_factory=list)
@@ -1403,11 +1414,11 @@ class Daemon:
             return False
         if f.retry_at > now:
             return False
+        if f.dirty_since:
+            # Local edits coming in hold back any sync, even one that fell due or is a retry,
+            # until they settle: a file saved mid-copy would fail it
+            return now >= self._settled_at(f)
         if not f.initialized or f.resync_reason or f.force_next:
-            return True
-        if f.dirty_since and (
-            now - f.last_event >= DEBOUNCE or now - f.dirty_since >= MAX_DIRTY_WAIT
-        ):
             return True
         return now >= f.next_due
 
@@ -1415,13 +1426,27 @@ class Daemon:
         """When _folder_due turns true for f if nothing else changes (inf: not by itself)."""
         if self._folder_blocked(f) or f.remote not in self.remotes:
             return float("inf")
-        if not f.initialized or f.resync_reason or f.force_next:
+        if f.dirty_since:
+            at = self._settled_at(f)
+        elif not f.initialized or f.resync_reason or f.force_next:
             at = now
         else:
             at = f.next_due
-            if f.dirty_since:
-                at = min(at, f.last_event + DEBOUNCE, f.dirty_since + MAX_DIRTY_WAIT)
         return max(at, f.retry_at)
+
+    @staticmethod
+    def _settled_at(f: Folder) -> float:
+        """When f's local edits count as settled: DEBOUNCE after the last one, and never more
+        than MAX_DIRTY_WAIT after they began, or after the retry they waited for fell due."""
+        return min(
+            f.last_event + DEBOUNCE, max(f.dirty_since, f.retry_at) + MAX_DIRTY_WAIT
+        )
+
+    @staticmethod
+    def _skip_settling(f: Folder) -> None:
+        """The user asked for this sync: it doesn't wait for local edits to settle."""
+        if f.dirty_since:
+            f.last_event = min(f.last_event, time.time() - DEBOUNCE)
 
     def _scheduler_sleep(self, now: float) -> float:
         """How long the scheduler can sleep before a folder is due. Folders due but held back
@@ -1521,9 +1546,16 @@ class Daemon:
             # Local files a sync overwrites or deletes are moved here instead of being lost
             "backupDir2": str(paths.backup_dir(f.id) / time.strftime("%Y-%m-%d")),
             "_async": True,
-            "_group": f"guac/{f.id}",
-            # notes.conflict1.md rather than notes.md.conflict1, so it still opens in the right app
-            "_config": {"SuffixKeepExtension": True},
+            "_group": SYNC_STATS_GROUP,
+            "_config": {
+                # notes.conflict1.md rather than notes.md.conflict1, so it still opens in the
+                # right app
+                "SuffixKeepExtension": True,
+                # A file saved while it was copied is copied again within the same sync, once
+                # it settles (--resilient)
+                "Retries": BISYNC_RETRIES,
+                "RetriesInterval": f"{BISYNC_RETRY_SLEEP}s",
+            },
         }
         if not f.initialized or f.resync_reason:
             params["resync"] = True
@@ -1531,6 +1563,7 @@ class Daemon:
         if f.force_next:
             params["force"] = True
         f.run_resync = bool(params.get("resync"))
+        f.run_forced = bool(params.get("force"))
         if f.run_resync and f.resync_reason == "recover":
             # Survives an interruption or restart between the repair and the next sync.
             f.recovery_attempted = True
@@ -1566,7 +1599,7 @@ class Daemon:
     async def _poll_job(self, f: Folder) -> None:
         if f.stopping:
             return
-        group = f"guac/{f.id}"
+        group = SYNC_STATS_GROUP
         job = f.job_id
         w = self.workers.get(f.id)
         lost = w is None or w.proc.returncode is not None
@@ -1622,7 +1655,7 @@ class Daemon:
         await self._finish_sync(f, js)
 
     async def _finish_sync(self, f: Folder, js: dict[str, Any]) -> None:
-        group = f"guac/{f.id}"
+        group = SYNC_STATS_GROUP
         changes = checks = 0
         w = self.workers.get(f.id)
         try:
@@ -1679,6 +1712,8 @@ class Daemon:
                 f.dirty_since = now
                 f.last_event = now + FOLLOWUP_DEBOUNCE - DEBOUNCE
                 f.followup_only = True
+            if rerun:
+                self._skip_settling(f)
             self._ensure_watching(f)
             log.info(
                 "sync %s done: %d change(s)%s",
@@ -1698,11 +1733,31 @@ class Daemon:
             detail = util.clean_error(critical or err or text)
             blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
             transient = _transient_failure(blob)
+            # The whole output: the cause often comes long before the critical line
+            # Without the tries bisync made again: an error a retry fixed isn't why it stopped
+            last = bisync.drop_retried(text)
+            changed = bisync.changed_under_sync(last, err)
+            other = bisync.other_sync_error(last, err)
+            if changed is None and not other:
+                # A last try that only repeats the consequence ("not deleting files as there
+                # were IO errors": bisync's retries through rc before the stats group fix).
+                # Then the earlier tries are all there is to go by, for either kind of error
+                changed = bisync.changed_under_sync(text, err)
+                other = bisync.other_sync_error(text, err)
+            # The file changing is the cause only when nothing else failed too
+            if other:
+                changed = None
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
                 detail,
-                f" ({transient})" if transient else "",
+                f" ({transient})"
+                if transient
+                else (
+                    " (a file changed while it was copied)"
+                    if changed is not None
+                    else ""
+                ),
             )
             if (
                 "run with --force" in blob
@@ -1760,6 +1815,46 @@ class Daemon:
                     )
                     if "must run --resync" in blob:
                         f.resync_reason = f.resync_reason or "recover"
+                elif kind not in ("network", "rate") and changed is not None:
+                    # A file saved again every time this sync copied it. Nothing is broken:
+                    # once the edits settle, an ordinary sync takes the newer copy over, from
+                    # the listings this one began with. A resync now would meet the same edits
+                    # mid-copy and fail as a repair. A resync that met them stays pending.
+                    if not was_resync:
+                        self._record_stopped_sync(f, text)
+                    # Counted by its own kind: a backoff left by a network outage isn't a streak
+                    streak = f.error_kind in ("busy", "changing")
+                    stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
+                    # "Sync anyway" still applies once the edits settle, for one retry: after
+                    # that, what the user agreed to may no longer be what it would apply
+                    f.force_next = f.force_next or (f.run_forced and not streak)
+                    if streak:
+                        # A restart or a resume forgets the backoff, not the streak
+                        f.backoff = min(
+                            max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
+                        )
+                    else:
+                        f.backoff = CHANGED_RETRY
+                    f.retry_at = now + f.backoff
+                    name = f" ({util.neutralize_controls(changed)})" if changed else ""
+                    if stuck:
+                        # Still at the longest wait, some ten minutes on: a file never quiet, or
+                        # a cloud that changes what it stores. Waiting won't fix either
+                        f.error = (
+                            f"A file never matches its copy in the cloud{name}: it keeps "
+                            "changing, or the cloud changes it on upload. "
+                            "Retrying every 5 minutes."
+                        )
+                        f.error_kind = "changing"
+                    elif streak:
+                        f.error = (
+                            f"A file keeps changing while it syncs{name}. "
+                            "Trying again once it settles."
+                        )
+                        f.error_kind = "busy"
+                    else:
+                        # Once is an edit landing mid-upload: not worth showing
+                        f.error, f.error_kind = "", "busy"
                 elif kind not in ("network", "rate") and (
                     was_resync
                     or "must run --resync" in blob
@@ -1786,6 +1881,11 @@ class Daemon:
                     # a transfer sets the listings aside, and --recover puts them back on the
                     # next ordinary sync. A resync would bring back files deleted since the
                     # last sync. Should the backups be gone, that sync says so and repairs.
+                    if not was_resync:
+                        self._record_stopped_sync(f, text)
+                    if f.error_kind in ("busy", "changing"):
+                        # The waits for a changing file aren't this error's to double
+                        f.backoff = 0
                     if kind == "rate":
                         f.backoff = min(max(f.backoff * 2, 120.0), 1800.0)
                         detail = self._shared_client_note(f.remote) or detail
@@ -1811,6 +1911,22 @@ class Daemon:
         self._recent_due = now + 1
         self.mark()
         self.wake()
+
+    def _record_stopped_sync(self, f: Folder, output: str) -> None:
+        """Have the next sync carry on from what a sync that stopped did: put back the listings
+        it set aside, and record in them what it copied (bisync.restore_listings,
+        bisync.record_copies). Not awaited: until this result is recorded, nothing may start
+        another sync of the folder, which would read the listings."""
+        workdir = paths.bisync_dir(f.id)
+        try:
+            if bisync.restore_listings(workdir):
+                log.info("sync %s: the next one carries on from where it began", f.id)
+            if copied := bisync.record_copies(workdir, output):
+                log.info(
+                    "sync %s: recorded %d file(s) it had copied", f.id, len(copied)
+                )
+        except Exception:
+            log.exception("sync %s: could not record where it stopped", f.id)
 
     def _keep_changes_waiting(self, f: Folder) -> None:
         """A sync that didn't finish may not have carried the edits it set out with."""
@@ -3162,9 +3278,11 @@ class Daemon:
         return {"message": message}
 
     def _catch_up(self, f: Folder) -> None:
-        """Sync at the first chance, whatever error or backoff was pending before."""
+        """Sync at the first chance, whatever error or backoff was pending before, and without
+        waiting for local edits to settle."""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
         f.error = f.error_kind = ""
+        self._skip_settling(f)
         self._ensure_watching(f)
 
     def _catch_up_folders(self) -> int:
@@ -3367,6 +3485,7 @@ class Daemon:
             f.force_next = False
         f.attention = f.attention_code = f.error = f.error_kind = ""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
+        self._skip_settling(f)
         self._persist_folder(f)
         self.wake()
         self.mark()
