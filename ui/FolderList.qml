@@ -22,6 +22,7 @@ Item {
 
   signal toggled()
   signal keepFolderRequested()
+  signal filtersRequested()
 
   readonly property color dim: Qt.darker(foreground, 1.6)
   // The header's glyph column; the folders hang under its label, along a guide from the glyph
@@ -178,6 +179,7 @@ Item {
         fontFamily: root.fontFamily
         home: root.home
         animate: root.animate
+        onFiltersRequested: root.filtersRequested()
         Behavior on Layout.preferredHeight { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: 140 } }
       }

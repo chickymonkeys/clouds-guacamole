@@ -20,6 +20,9 @@ CursorSurface {
   // Off while the panel is closed: spinners in a hidden window still tick
   property bool animate: true
 
+  // The panel shows Settings with the global never-sync list open
+  signal filtersRequested()
+
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property string state_: folder.state || ""
   readonly property bool syncing: state_ === "syncing"
@@ -386,7 +389,7 @@ CursorSurface {
               bordered: false
               onClicked: {
                 root.filtering = false
-                root.service.showFilters()
+                root.filtersRequested()
               }
             }
           }

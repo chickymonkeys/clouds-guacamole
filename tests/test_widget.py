@@ -4,6 +4,7 @@
 python3 tests/test_widget.py
 """
 
+import json
 import os
 import re
 import shutil
@@ -32,6 +33,13 @@ class WidgetSource(unittest.TestCase):
         for path in files:
             for number, line in enumerate(path.read_text().splitlines(), 1):
                 self.assertIsNone(bare.search(line), f"{path.name}:{number}: {line}")
+
+    def test_the_shared_service_reloads_with_the_plugin(self) -> None:
+        # Omarchy keeps a keepLoaded service across plugin reloads: after an update, the new
+        # widget would talk to the old Service.qml until the shell restarts
+        manifest = json.loads((REPO / "manifest.json").read_text())
+        self.assertIn("service", manifest["kinds"])
+        self.assertNotIn("keepLoaded", manifest)
 
 
 @unittest.skipUnless(

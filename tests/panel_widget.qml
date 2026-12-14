@@ -10,6 +10,7 @@ ShellRoot {
   id: root
   property int step: 0
   property var widget: null
+  property var other: null
   property var checks: [
     function() {
       var component = Qt.createComponent(Qt.resolvedUrl("gui/Panel.qml"))
@@ -41,6 +42,22 @@ ShellRoot {
       truth(root.widget.panelView() !== null, "the panel is built when it opens")
       equal(root.widget.panelView().currentView, "settings", "on the view asked for")
       truth(root.widget.panelView().service === shared, "with the shared service")
+      // A second screen's widget, on the same connection
+      root.other = Qt.createComponent(Qt.resolvedUrl("gui/Panel.qml")).createObject(host, { bar: fakeBar })
+      shared._applyState({ drives: [{ name: "Cloud", label: "Cloud", stream: false, mountState: "off",
+                                      folders: [{ id: "a", remote: "Cloud", name: "Notes", path: "Notes",
+                                                  local: "/tmp/notes", state: "synced", initialized: true }] }] })
+      root.widget.openView("drives")
+      root.other.openView("drives")
+    },
+    function() {
+      var edit = find(root.widget.panelView(), function(item) { return item.text === "Edit global list" })
+      truth(edit !== null, "a folder's link to the global never-sync list, on the first screen")
+      edit.clicked()
+    },
+    function() {
+      equal(root.widget.panelView().currentView, "settings", "the folder's panel shows the never-sync list")
+      equal(root.other.panelView().currentView, "drives", "the other screen's panel stays where it was")
       console.log("PANEL_WIDGET_PASS")
       Qt.quit()
     },
