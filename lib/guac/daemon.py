@@ -30,6 +30,7 @@ import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,11 @@ TICK_ACTIVE = 1.0  # while anything transfers
 TICK_IDLE = 3.0  # a client is connected, nothing moving
 TICK_BACKGROUND = 10.0  # nobody watching
 QUOTA_TTL = 30 * 60
-RECENT_TTL = 60
+RECENT_TTL = 60  # a mount's cache: opening a file through it sends no event
+# A local folder's files change only by an event or a sync that copies: this is a backstop
+LOCAL_RECENT_TTL = 30 * 60
+# Backups only grow by syncs that copy, and shrink by pruning: this too is a backstop
+BACKUP_COUNT_TTL = 10 * 60
 RECENT_LIMIT = 12
 MAX_SYNC_JOBS = 3  # folders syncing at once, each in its own rclone process
 DEBOUNCE = 4.0  # quiet time after a local change before syncing it
@@ -525,6 +530,12 @@ class Daemon:
         self.recent: list[dict[str, Any]] = []
         self._recent_at = 0.0
         self._recent_due = 0.0
+        # Each source's newest files ("drive:<name>", "folder:<id>") and when it was scanned,
+        # and the sources whose files changed since: only those are scanned again
+        self._recent_groups: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._recent_stale: set[str] = set()
+        self._backups_counted = 0.0
+        self._backups_due = True
         self.auth: dict[str, Any] = {
             "busy": False,
             "waiting": False,
@@ -1203,7 +1214,7 @@ class Daemon:
         d.backoff, d.retry_at, d.error, d.error_kind = 0, 0, "", ""
         log.info("mounted %s at %s", d.name, mp)
         self.mark()
-        self._recent_due = time.time() + 3
+        self._recent_changed(f"drive:{d.name}", 3)
         self._spawn(self._warm(d))
 
     def _mount_failed(self, d: Drive, msg: str, kind: str, retry: bool = True) -> None:
@@ -1908,7 +1919,10 @@ class Daemon:
                 f.next_due = min(f.next_due, f.retry_at)
             self._keep_changes_waiting(f)
         self._persist_folder(f)
-        self._recent_due = now + 1
+        # A sync that copied nothing changed no file: most of them, every few minutes
+        if changes or not js.get("success"):
+            self._recent_changed(f"folder:{f.id}", 1)
+            self._backups_due = True
         self.mark()
         self.wake()
 
@@ -2055,7 +2069,7 @@ class Daemon:
             if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF) and dirpath == f.local:
                 f.watching = False
             if ev.mask & (IN_CLOSE_WRITE | IN_MOVED_TO) and not ev.mask & IN_ISDIR:
-                self._recent_due = min(self._recent_due or now + 2, now + 2)
+                self._recent_changed(f"folder:{fid}", 2)
             touched.add(fid)
             self._mark_folder_dirty(f, now)
         if touched:
@@ -2302,12 +2316,15 @@ class Daemon:
                         int(self.cfg.get("backup_days", 30)),
                         timeout=120,
                     )
-                count = await self.fs(
-                    _count_files, str(paths.backup_root()), timeout=20
-                )
-                if count != self.backup_files:
-                    self.backup_files = count
-                    self.mark()
+                    self._backups_due = True
+                if self._backups_due or now - self._backups_counted >= BACKUP_COUNT_TTL:
+                    self._backups_due, self._backups_counted = False, now
+                    count = await self.fs(
+                        _count_files, str(paths.backup_root()), timeout=20
+                    )
+                    if count != self.backup_files:
+                        self.backup_files = count
+                        self.mark()
             except Exception:
                 log.exception("maintenance failed")
 
@@ -2428,34 +2445,80 @@ class Daemon:
             finally:
                 d.quota_busy = False
 
+    def _recent_changed(self, key: str | None, delay: float) -> None:
+        """Have this source's recent files scanned again in delay seconds: None for all."""
+        if key is None:
+            self._recent_groups.clear()
+        else:
+            self._recent_stale.add(key)
+        now = time.time()
+        self._recent_due = min(self._recent_due or now + delay, now + delay)
+
     async def _refresh_recent(self) -> None:
-        drives = [
-            (d.meta_path, d.data_path, d.mount_point, d.name)
-            for d in self.drives.values()
-            if d.mount_state == "mounted" and d.meta_path
+        """Scan again the sources whose recent files may have changed, and merge them with
+        those of the others as last scanned. Scanning all synced folders reads every entry
+        in them: tens of thousands, a tenth of a second, too much to do after every sync."""
+        now = time.time()
+        sources: dict[str, tuple[float, Callable[[], list[dict[str, Any]]]]] = {}
+        for d in self.drives.values():
+            if d.mount_state == "mounted" and d.meta_path:
+                sources[f"drive:{d.name}"] = (
+                    RECENT_TTL,
+                    partial(
+                        recent.from_vfs_cache,
+                        d.meta_path,
+                        d.data_path,
+                        d.mount_point,
+                        d.name,
+                        RECENT_LIMIT,
+                    ),
+                )
+        for f in self.folders.values():
+            if f.initialized:
+                # Without watches nothing says when its files change
+                sources[f"folder:{f.id}"] = (
+                    LOCAL_RECENT_TTL if f.watching else RECENT_TTL,
+                    partial(
+                        recent.from_local_folder,
+                        f.local,
+                        f.remote,
+                        f.path,
+                        RECENT_LIMIT,
+                    ),
+                )
+        for key in set(self._recent_groups) - set(sources):
+            del self._recent_groups[key]
+        scan = {
+            key: fn
+            for key, (ttl, fn) in sources.items()
+            if key in self._recent_stale
+            or key not in self._recent_groups
+            or now - self._recent_groups[key][0] >= ttl
+        }
+        self._recent_stale = (self._recent_stale & set(sources)) - set(scan)
+        if scan:
+            try:
+                found = await self.fs(
+                    lambda: {key: fn() for key, fn in scan.items()}, timeout=30
+                )
+            except (asyncio.TimeoutError, OSError):
+                self._recent_stale |= set(scan)
+                return
+            for key, items in found.items():
+                self._recent_groups[key] = (now, items)
+        self._recent_at = now
+        if not self._recent_stale:  # else one changed while it was scanned: due again
+            self._recent_due = 0.0
+        items = [
+            dict(
+                item,
+                name=util.neutralize_controls(item["name"]),
+                folder=util.neutralize_controls(item["folder"]),
+            )
+            for item in recent.merge(
+                (items for _, items in self._recent_groups.values()), RECENT_LIMIT
+            )
         ]
-        folders = [
-            (f.local, f.remote, f.path) for f in self.folders.values() if f.initialized
-        ]
-
-        def scan() -> list[dict[str, Any]]:
-            groups = [
-                recent.from_vfs_cache(m, dp, mp, n, RECENT_LIMIT)
-                for m, dp, mp, n in drives
-            ]
-            groups += [
-                recent.from_local_folder(l, r, p, RECENT_LIMIT) for l, r, p in folders
-            ]
-            return recent.merge(groups, RECENT_LIMIT)
-
-        try:
-            items = await self.fs(scan, timeout=30)
-        except (asyncio.TimeoutError, OSError):
-            return
-        self._recent_at, self._recent_due = time.time(), 0.0
-        for item in items:
-            item["name"] = util.neutralize_controls(item["name"])
-            item["folder"] = util.neutralize_controls(item["folder"])
         if items != self.recent:
             self.recent = items
             self.mark()
@@ -2780,7 +2843,7 @@ class Daemon:
         """The panel opened: freshen cheap things now, stale quotas in the background."""
         now = time.time()
         if now - self._recent_at > 10:
-            self._recent_due = now
+            self._recent_changed(None, 0)
         for name in self.remotes:
             q = self.st["quota"].get(name)
             if q and now - q.get("at", 0) > 10 * 60 and not q.get("unsupported"):
