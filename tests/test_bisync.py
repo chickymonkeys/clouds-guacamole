@@ -123,6 +123,14 @@ class SyncErrors(unittest.TestCase):
             ),
             "02 Areas/a - b.md",
         )
+        # Wrapped twice, in words with punctuation (multi-thread uploads)
+        self.assertEqual(
+            changed_under_sync(
+                "ERROR : big.bin: Failed to copy: multi-thread copy: failed to write chunk: "
+                "can't copy - source file is being updated (size changed from 1 to 2)"
+            ),
+            "big.bin",
+        )
         # Here a name holds the words, and goes on after them
         for quoted in (
             (
@@ -162,6 +170,29 @@ class SyncErrors(unittest.TestCase):
         self.assertEqual(other_sync_error(last), "", "the retry fixed g.md")
         self.assertEqual(changed_under_sync(last), "f.md")
         self.assertEqual(drop_retried("no retries"), "no retries")
+
+    def test_a_retry_notice_over_several_lines(self) -> None:
+        # The error it quotes may be a page of HTML, as Google's 502 is
+        out = (
+            "ERROR : g.md: Failed to copy: googleapi: got HTTP response code 502 with body: <html>\n"
+            "<body>Bad Gateway</body>\n"
+            "</html>\n"
+            "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "NOTICE: copy2to1: Received error: googleapi: got HTTP response code 502 with "
+            "body: <html>\n"
+            "<body>Bad Gateway</body>\n"
+            "</html> - retrying as --resilient is set. Retry 1/3\n"
+            "INFO  : g.md: Copied (new)\n"
+            "ERROR : f.md: corrupted on transfer: md5 hashes differ\n"
+            "ERROR : Bisync critical error: corrupted on transfer: md5 hashes differ\n"
+        )
+        last = drop_retried(out)
+        self.assertTrue(last.startswith("INFO  : g.md: Copied"), last)
+        self.assertEqual(other_sync_error(last), "")
+        self.assertEqual(changed_under_sync(last), "f.md")
+        # A notice that never ends as bisync's does isn't one: nothing goes
+        unended = "NOTICE: copy2to1: Received error: x\nINFO  : y: Copied (new)\n"
+        self.assertEqual(drop_retried(unended), unended)
 
     def test_only_the_tries_bisync_made_again_are_dropped(self) -> None:
         # As rclone prints them: listing isn't retried, and each queue starts with its line
@@ -392,6 +423,42 @@ class Listings(unittest.TestCase):
             local_then=[line("a.md", 2, later), line("a.md ", 2, later)],
         )
         self.assertEqual(self.record("INFO  : a.md : Copied (new)\n"), ["a.md "])
+
+    def test_a_download_counts_once_the_file_it_replaced_is_backed_up(self) -> None:
+        # As rclone 1.76 prints them, the backups in a folder for the day
+        later = "2026-12-13T12:05:00.123456789+0100"
+        names = ["undeleted", "again here", "again there", "new", "failed up"]
+        self.stopped(
+            cloud=[line(n, 1) for n in names if n != "new"],
+            local=[line(n, 1) for n in names if n != "new"],
+            cloud_then=[
+                line(n, 1) if n == "failed up" else line(n, 2, later) for n in names
+            ],
+            local_then=[
+                line(n, 2, later) if n == "failed up" else line(n, 1)
+                for n in names
+                if n != "new"
+            ],
+        )
+        out = (
+            # Across filesystems, its original never deleted: no download after it
+            "INFO  : undeleted: Copied (new)\n"
+            "ERROR : undeleted: Couldn't delete: permission denied\n"
+            # The day's older backup of it removed first, on the same filesystem or not
+            "INFO  : again here: Deleted\n"
+            "INFO  : again here: Moved (server-side)\n"
+            "INFO  : again here: Copied (new)\n"
+            "INFO  : again there: Deleted\n"
+            "INFO  : again there: Copied (replaced existing)\n"
+            "INFO  : again there: Deleted\n"
+            "INFO  : again there: Copied (new)\n"
+            # Nothing of this device's to replace
+            "INFO  : new: Copied (new)\n"
+            # Up once, then copied again and that copy failed and was removed
+            "INFO  : failed up: Copied (replaced existing)\n"
+            "INFO  : failed up: Removing failed copy\n"
+        )
+        self.assertEqual(self.record(out), ["again here", "again there", "new"])
 
     def test_a_backslash_is_not_a_line_break(self) -> None:
         later = "2026-12-13T12:05:00.123456789+0100"
