@@ -20,7 +20,13 @@ sys.path.insert(0, str(REPO))
 
 from guac import recent
 from guac.daemon import SyncWorker, common
-from guac.inotify import IN_CLOSE_WRITE, Event
+from guac.inotify import (
+    IN_CLOSE_WRITE,
+    IN_DELETE,
+    IN_MOVED_FROM,
+    IN_Q_OVERFLOW,
+    Event,
+)
 
 from tests.recovery_sandbox import MockedJobs
 
@@ -76,39 +82,68 @@ class IdleWork(MockedJobs):
                 await self.d._refresh_recent()
                 self.assertEqual(self.scanned, [], "once")
 
-    async def test_a_saved_file_scans_its_folder_again(self) -> None:
-        (self.local / "new.md").write_text("new\n")
-        self.d.inotify = Mock(
-            read=Mock(return_value=[Event(1, IN_CLOSE_WRITE, 0, "new.md")])
-        )
+    def events(self, *events: Event) -> None:
+        self.d.inotify = Mock(read=Mock(return_value=list(events)))
         self.d._wd = {1: ("a", str(self.local))}
         self.d._on_inotify()
+
+    async def test_a_saved_file_scans_its_folder_again(self) -> None:
+        everything_at = self.d._recent_at
+        (self.local / "new.md").write_text("new\n")
+        self.events(Event(1, IN_CLOSE_WRITE, 0, "new.md"))
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
         self.assertIn("new.md", self.shown())
-
-    async def test_unchanged_folders_are_scanned_again_now_and_then(self) -> None:
-        stamp, items = self.d._recent_groups["folder:a"]
-        self.d._recent_groups["folder:a"] = (stamp - common.RECENT_TTL, items)
-        await self.d._refresh_recent()
-        self.assertEqual(self.scanned, [], "watched: a long while yet")
-        self.f.watching = False
-        await self.d._refresh_recent()
         self.assertEqual(
-            self.scanned, [str(self.local)], "unwatched: as often as a mount"
+            self.d._recent_at, everything_at, "the others' minute isn't put off"
         )
-        self.scanned.clear()
-        self.f.watching = True
+
+    async def test_a_deleted_or_moved_file_leaves_the_list(self) -> None:
+        for event in (
+            Event(1, IN_DELETE, 0, "note.md"),
+            Event(1, IN_MOVED_FROM, 0, "note.md"),
+            Event(-1, IN_Q_OVERFLOW, 0, ""),
+        ):
+            with self.subTest(mask=event.mask):
+                (self.local / "note.md").write_text("first\n")
+                self.d._recent_changed("folder:a", 0)
+                await self.d._refresh_recent()
+                self.assertEqual(self.shown(), ["note.md"])
+                self.scanned.clear()
+                (self.local / "note.md").unlink()
+                self.events(event)
+                await self.d._refresh_recent()
+                self.assertEqual(self.scanned, [str(self.local)])
+                self.assertEqual(self.shown(), [])
+
+    def age(self, seconds: float) -> None:
+        self.d._recent_at -= seconds
         stamp, items = self.d._recent_groups["folder:a"]
-        self.d._recent_groups["folder:a"] = (stamp - common.LOCAL_RECENT_TTL, items)
+        self.d._recent_groups["folder:a"] = (stamp - seconds, items)
+
+    async def test_every_source_is_scanned_again_each_minute(self) -> None:
+        """Also a watched folder: a file sync leaves out sends it no event."""
+        self.age(common.RECENT_TTL - 1)
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [])
+        self.age(1)
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
 
+    async def test_the_minute_scan_leaves_out_a_source_just_scanned(self) -> None:
+        self.d._recent_at -= common.RECENT_TTL
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [], "scanned a moment ago")
+
     async def test_opening_the_panel_scans_everything(self) -> None:
-        self.d._recent_at -= 60
+        self.age(common.RECENT_FRESH + 1)
         await self.d.cmd_touch({})
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
+        self.scanned.clear()
+        await self.d.cmd_touch({})
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [], "opened again at once")
 
     async def test_a_removed_folder_leaves_the_list(self) -> None:
         self.f.initialized = False

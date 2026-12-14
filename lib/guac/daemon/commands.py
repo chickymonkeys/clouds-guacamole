@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import __version__, config, paths, util
 from ..rc import RcError
-from .common import _SYSTEM_DIRS, Client, Drive, Folder, UserError
+from .common import _SYSTEM_DIRS, RECENT_FRESH, Client, Drive, Folder, UserError
 from .core import DaemonCore
 from .fsops import _kernel_path, _remove_empty_dir
 
@@ -154,8 +154,9 @@ class CommandsMixin(DaemonCore):
     async def cmd_touch(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """The panel opened: freshen cheap things now, stale quotas in the background."""
         now = time.time()
-        if now - self._recent_at > 10:
-            self._recent_changed(None, 0)
+        if now - self._recent_at > RECENT_FRESH:
+            # Scan every source now: those scanned in the last few seconds are left out
+            self._recent_at = 0.0
         for name in self.remotes:
             q = self.st["quota"].get(name)
             if q and now - q.get("at", 0) > 10 * 60 and not q.get("unsupported"):

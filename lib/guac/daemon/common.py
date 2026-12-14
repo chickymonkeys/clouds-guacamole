@@ -20,9 +20,10 @@ TICK_ACTIVE = 1.0  # while anything transfers
 TICK_IDLE = 3.0  # a client is connected, nothing moving
 TICK_BACKGROUND = 10.0  # nobody watching
 QUOTA_TTL = 30 * 60
-RECENT_TTL = 60  # a mount's cache: opening a file through it sends no event
-# A local folder's files change only by an event or a sync that copies: this is a backstop
-LOCAL_RECENT_TTL = 30 * 60
+# Every source's recent files are scanned again at least this often: opening a file through
+# a mount sends no event, and a folder's events don't cover files sync leaves out
+RECENT_TTL = 60
+RECENT_FRESH = 10  # scanned this recently, a source isn't scanned again for the panel
 RECENT_LIMIT = 12
 MAX_SYNC_JOBS = 3  # folders syncing at once, each in its own rclone process
 DEBOUNCE = 4.0  # quiet time after a local change before syncing it

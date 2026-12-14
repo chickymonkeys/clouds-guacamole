@@ -49,8 +49,8 @@ class DaemonCore:
         self.online = util.has_default_route()
         self.transfers: dict[str, Any] = {"count": 0, "speed": 0, "names": []}
         self.recent: list[dict[str, Any]] = []
-        self._recent_at = 0.0
-        self._recent_due = 0.0
+        self._recent_at = 0.0  # the last scan of every source
+        self._recent_due = 0.0  # when the sources that changed are scanned, if any did
         # Each source's newest files ("drive:<name>", "folder:<id>") and when it was scanned,
         # and the sources whose files changed since: only those are scanned again
         self._recent_groups: dict[str, tuple[float, list[dict[str, Any]]]] = {}

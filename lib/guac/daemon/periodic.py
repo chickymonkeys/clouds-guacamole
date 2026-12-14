@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any
 from .. import config, filters, paths, recent, util
 from ..rc import RcError
 from .common import (
-    LOCAL_RECENT_TTL,
     QUOTA_TTL,
+    RECENT_FRESH,
     RECENT_LIMIT,
     RECENT_TTL,
     TICK_ACTIVE,
@@ -387,57 +387,44 @@ class PeriodicMixin(DaemonCore):
             finally:
                 d.quota_busy = False
 
-    def _recent_changed(self, key: str | None, delay: float) -> None:
-        """Have this source's recent files scanned again in delay seconds: None for all."""
-        if key is None:
-            self._recent_groups.clear()
-        else:
-            self._recent_stale.add(key)
+    def _recent_changed(self, key: str, delay: float) -> None:
+        """Have this source's recent files scanned again in delay seconds."""
+        self._recent_stale.add(key)
         now = time.time()
         self._recent_due = min(self._recent_due or now + delay, now + delay)
 
     async def _refresh_recent(self) -> None:
-        """Scan again the sources whose recent files may have changed, and merge them with
-        those of the others as last scanned. Scanning all synced folders reads every entry
-        in them: tens of thousands, a tenth of a second, too much to do after every sync."""
+        """Scan again the sources whose recent files changed, and once a minute all the
+        others, then merge them with what was last found in each. Scanning every synced
+        folder reads all their entries, tens of thousands: too much to do after every sync."""
         now = time.time()
-        sources: dict[str, tuple[float, Callable[[], list[dict[str, Any]]]]] = {}
+        everything = now - self._recent_at >= RECENT_TTL
+        sources: dict[str, Callable[[], list[dict[str, Any]]]] = {}
         for d in self.drives.values():
             if d.mount_state == "mounted" and d.meta_path:
-                sources[f"drive:{d.name}"] = (
-                    RECENT_TTL,
-                    partial(
-                        recent.from_vfs_cache,
-                        d.meta_path,
-                        d.data_path,
-                        d.mount_point,
-                        d.name,
-                        RECENT_LIMIT,
-                    ),
+                sources[f"drive:{d.name}"] = partial(
+                    recent.from_vfs_cache,
+                    d.meta_path,
+                    d.data_path,
+                    d.mount_point,
+                    d.name,
+                    RECENT_LIMIT,
                 )
         for f in self.folders.values():
             if f.initialized:
-                # Without watches nothing says when its files change
-                sources[f"folder:{f.id}"] = (
-                    LOCAL_RECENT_TTL if f.watching else RECENT_TTL,
-                    partial(
-                        recent.from_local_folder,
-                        f.local,
-                        f.remote,
-                        f.path,
-                        RECENT_LIMIT,
-                    ),
+                sources[f"folder:{f.id}"] = partial(
+                    recent.from_local_folder, f.local, f.remote, f.path, RECENT_LIMIT
                 )
         for key in set(self._recent_groups) - set(sources):
             del self._recent_groups[key]
         scan = {
             key: fn
-            for key, (ttl, fn) in sources.items()
+            for key, fn in sources.items()
             if key in self._recent_stale
             or key not in self._recent_groups
-            or now - self._recent_groups[key][0] >= ttl
+            or (everything and now - self._recent_groups[key][0] >= RECENT_FRESH)
         }
-        self._recent_stale = (self._recent_stale & set(sources)) - set(scan)
+        self._recent_stale = set()
         if scan:
             try:
                 found = await self.fs(
@@ -448,7 +435,8 @@ class PeriodicMixin(DaemonCore):
                 return
             for key, items in found.items():
                 self._recent_groups[key] = (now, items)
-        self._recent_at = now
+        if everything:
+            self._recent_at = now
         if not self._recent_stale:  # else one changed while it was scanned: due again
             self._recent_due = 0.0
         items = [

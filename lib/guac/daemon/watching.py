@@ -8,7 +8,6 @@ import time
 from typing import TYPE_CHECKING
 
 from ..inotify import (
-    IN_CLOSE_WRITE,
     IN_CREATE,
     IN_DELETE_SELF,
     IN_IGNORED,
@@ -110,6 +109,7 @@ class WatchingMixin(DaemonCore):
             if ev.mask & IN_Q_OVERFLOW:
                 for f in self.folders.values():
                     self._mark_folder_dirty(f, now)
+                    self._recent_changed(f"folder:{f.id}", 2)
                 continue
             entry = self._wd.get(ev.wd)
             if entry is None:
@@ -134,10 +134,11 @@ class WatchingMixin(DaemonCore):
                 self._spawn(self._add_watches(fid, os.path.join(dirpath, ev.name)))
             if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF) and dirpath == f.local:
                 f.watching = False
-            if ev.mask & (IN_CLOSE_WRITE | IN_MOVED_TO) and not ev.mask & IN_ISDIR:
-                self._recent_changed(f"folder:{fid}", 2)
             touched.add(fid)
             self._mark_folder_dirty(f, now)
+        for fid in touched:
+            # Saved, deleted or moved: its newest files may be others now
+            self._recent_changed(f"folder:{fid}", 2)
         if touched:
             self.wake()
 

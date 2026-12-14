@@ -487,7 +487,7 @@ class SyncingMixin(DaemonCore):
             self._keep_changes_waiting(f)
         self._persist_folder(f)
         # A sync that copied nothing changed no file: most of them, every few minutes
-        if changes or not js.get("success"):
+        if changes or was_resync or not js.get("success"):
             self._recent_changed(f"folder:{f.id}", 1)
         self.mark()
         self.wake()
