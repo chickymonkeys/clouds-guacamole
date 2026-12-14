@@ -125,14 +125,6 @@ Item {
     panelFlick.contentY = 0
   }
 
-  Connections {
-    target: root.service
-    function onFiltersRequested() {
-      root.showView("settings")
-      settingsView.openFilters()
-    }
-  }
-
   function openBrowse(remote) {
     service.clearError()
     var d = service.driveByName(remote)
@@ -340,6 +332,11 @@ Item {
               root.openBrowse(remote)
             }
             onClientIdRequested: function(remote) { root.openClient(remote) }
+            // Asked from a folder: Settings, with the global never-sync list open
+            onFiltersRequested: {
+              root.showView("settings")
+              settingsView.openFilters()
+            }
           }
         }
 

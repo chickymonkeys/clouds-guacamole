@@ -1,0 +1,177 @@
+"""Filesystem work guacd hands to its threads: mount points, folders, filters, backups."""
+
+import logging
+import os
+import re
+import shutil
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from .. import config, paths
+from .common import UserError
+
+log = logging.getLogger("guac")
+
+
+def _prepare_mount_point(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+    with os.scandir(path) as it:
+        for _ in it:
+            raise UserError(
+                f"The mount folder {path} is not empty. Move its files away or pick another location."
+            )
+
+
+def _remove_empty_dir(path: str) -> None:
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _kernel_path(path: str) -> str:
+    """How /proc/self/mountinfo will name a mount at path: resolve the parent, never the mount itself."""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def _probe(path: str) -> bool:
+    """True if path answers stat; False if it's a dead mount (ENOTCONN and friends)."""
+    try:
+        os.stat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _top_dirs(path: str, limit: int) -> list[str]:
+    names = []
+    with os.scandir(path) as it:
+        for entry in it:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    names.append(entry.name)
+            except OSError:
+                continue
+            if len(names) >= limit:
+                break
+    return names
+
+
+def _list_dirs(path: str, limit: int) -> list[str]:
+    names = []
+    with os.scandir(path) as it:
+        for entry in it:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    names.append(entry.name)
+            except OSError:
+                continue
+            if len(names) >= limit:
+                break
+    return sorted(names, key=str.lower)
+
+
+def _collect_dirs(
+    top: str, limit: int, skip: Callable[[str], bool] | None = None
+) -> list[str]:
+    found = []
+    stack = [top]
+    while stack and len(found) < limit:
+        d = stack.pop()
+        found.append(d)
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    try:
+                        if (
+                            entry.is_dir(follow_symlinks=False)
+                            and not entry.name.startswith(".Trash-")
+                            and (skip is None or not skip(entry.path))
+                        ):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def _relative(path: str, top: str) -> str:
+    if path.startswith(top + "/"):
+        return path[len(top) + 1 :]
+    return os.path.relpath(path, top)
+
+
+def _write_filters(path: Path, text: str) -> None:
+    """Write a filter file in place of the old one, only when its rules changed."""
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except OSError:
+        pass
+    config.write_text_atomic(path, text)
+
+
+def _ensure_link(fid: str, target: str) -> str:
+    link_dir = paths.ensure_private_dir(paths.link_dir())
+    link = link_dir / fid
+    try:
+        if os.readlink(link) == target:
+            return str(link)
+        os.unlink(link)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        os.unlink(link)
+    os.symlink(target, link)
+    return str(link)
+
+
+def _session_name_length(remote_spec: str, link: str) -> int:
+    """Length of the file names bisync derives from both sides (see rclone's bilib.SessionName)."""
+    canon = lambda s: re.sub(r"[\\/:?*<>|]", "_", s.strip("\\/"))
+    return len(canon(remote_spec)) + 2 + len(canon(link)) + len(".path1.lst-dry-new")
+
+
+def _dir_nonempty(path: str) -> bool:
+    try:
+        with os.scandir(path) as it:
+            for _ in it:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _prune_backups(root: str, days: int) -> None:
+    cutoff = time.time() - days * 86400
+    try:
+        folders = list(os.scandir(root))
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            dated = list(os.scandir(folder.path))
+        except OSError:
+            continue
+        for d in dated:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name):
+                try:
+                    if time.mktime(time.strptime(d.name, "%Y-%m-%d")) < cutoff:
+                        shutil.rmtree(d.path, ignore_errors=True)
+                except ValueError:
+                    pass
+
+
+def _count_files(root: str, limit: int = 10000) -> int:
+    count = 0
+    for _, _, files in os.walk(root):
+        count += len(files)
+        if count >= limit:
+            break
+    return count

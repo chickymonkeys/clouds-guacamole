@@ -8,7 +8,6 @@ import Quickshell.Io
 Item {
   id: root
 
-  property var settings: ({})
   property string pluginDir: ""
   readonly property string cli: pluginDir + "/bin/guac"
   readonly property string home: String(Quickshell.env("HOME") || "")
@@ -70,7 +69,9 @@ Item {
     return parts.join(" · ")
   }
   readonly property bool hasDrives: drives.length > 0
-  readonly property bool busy: summary.syncing > 0 || transfers.count > 0 || summary.uploads > 0
+  // Files moving, as opposed to a sync that only checks: most syncs find nothing to copy
+  readonly property bool moving: transfers.count > 0 || summary.uploads > 0
+  readonly property bool busy: summary.syncing > 0 || moving
 
   // ---- transient feedback for the panel's status line
   property string lastAction: ""
@@ -81,8 +82,6 @@ Item {
   property int pendingRequests: 0
 
   signal stateUpdated()
-  // Asked from a folder: the panel shows Settings with the global never-sync list open
-  signal filtersRequested()
   signal replied(int id, bool ok, var data, string error)
 
   property int _nextId: 1
@@ -251,7 +250,6 @@ Item {
   function setExcludes(id, patterns) {
     act("set_excludes", id ? { id: id, patterns: patterns } : { patterns: patterns }, "Saving…")
   }
-  function showFilters() { filtersRequested() }
   function syncNow(id) { act("sync_now", id ? { id: id } : {}, "") }
   function resolveFolder(id, action) { act("resolve", { id: id, action: action }, "") }
   function clearConflicts(id) { request("clear_conflicts", { id: id }) }
@@ -295,6 +293,12 @@ Item {
     bridgeProc.running = true
   }
 
+  // A widget's own connection, once the plugin's shared one exists
+  function disconnect() {
+    reconnectTimer.stop()
+    bridgeProc.running = false
+  }
+
   function ensureDaemon() {
     if (ensureProc.running || pluginDir === "") return
     starting = true
@@ -333,7 +337,7 @@ Item {
     onExited: function(exitCode) {
       root._onSocketState(false)
       if (exitCode !== 0 && bridgeErr.text) root.startError = String(bridgeErr.text).trim()
-      if (!reconnectTimer.running) reconnectTimer.restart()
+      if (root.pluginDir !== "" && !reconnectTimer.running) reconnectTimer.restart()
     }
   }
 
@@ -376,5 +380,5 @@ Item {
   }
 
   Component.onCompleted: connectNow()
-  onPluginDirChanged: connectNow()
+  onPluginDirChanged: pluginDir === "" ? disconnect() : connectNow()
 }

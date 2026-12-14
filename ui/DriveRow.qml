@@ -26,6 +26,7 @@ Item {
 
   signal keepFolderRequested(string remote)
   signal clientIdRequested(string remote)
+  signal filtersRequested()
   signal foldersToggled()
 
   readonly property color dim: Qt.darker(foreground, 1.6)
@@ -531,6 +532,7 @@ Item {
       animate: root.animate
       onToggled: root.foldersToggled()
       onKeepFolderRequested: root.keepFolderRequested(root.drive.name)
+      onFiltersRequested: root.filtersRequested()
     }
   }
 }

@@ -20,6 +20,9 @@ CursorSurface {
   // Off while the panel is closed: spinners in a hidden window still tick
   property bool animate: true
 
+  // The panel shows Settings with the global never-sync list open
+  signal filtersRequested()
+
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property string state_: folder.state || ""
   readonly property bool syncing: state_ === "syncing"
@@ -120,20 +123,12 @@ CursorSurface {
           font.pixelSize: Style.font.body
         }
 
-        Text {
+        Spinner {
           visible: root.syncing
+          spinning: root.syncing && root.animate && root.visible
           anchors.centerIn: parent
-          text: "󰑐"
-          color: Commons.Color.accent
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          RotationAnimation on rotation {
-            running: root.syncing && root.animate && root.visible
-            from: 0
-            to: 360
-            duration: 1100
-            loops: Animation.Infinite
-          }
         }
       }
 
@@ -394,7 +389,7 @@ CursorSurface {
               bordered: false
               onClicked: {
                 root.filtering = false
-                root.service.showFilters()
+                root.filtersRequested()
               }
             }
           }

@@ -22,6 +22,7 @@ Item {
 
   signal toggled()
   signal keepFolderRequested()
+  signal filtersRequested()
 
   readonly property color dim: Qt.darker(foreground, 1.6)
   // The header's glyph column; the folders hang under its label, along a guide from the glyph
@@ -96,20 +97,12 @@ Item {
             font.pixelSize: Style.font.body
           }
 
-          Text {
+          Spinner {
             visible: root.busy
+            spinning: root.busy && root.animate
             anchors.centerIn: parent
-            text: "󰑐"
-            color: Commons.Color.accent
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
-            RotationAnimation on rotation {
-              running: root.busy && root.animate
-              from: 0
-              to: 360
-              duration: 1100
-              loops: Animation.Infinite
-            }
           }
         }
 
@@ -186,6 +179,7 @@ Item {
         fontFamily: root.fontFamily
         home: root.home
         animate: root.animate
+        onFiltersRequested: root.filtersRequested()
         Behavior on Layout.preferredHeight { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: 140 } }
       }
