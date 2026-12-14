@@ -17,7 +17,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
-from guac import daemon, recent
+from guac import recent
+from guac.daemon import common, periodic
 from guac.inotify import IN_CLOSE_WRITE, Event
 
 from tests.test_recovery import MockedJobs
@@ -87,7 +88,7 @@ class IdleWork(MockedJobs):
 
     async def test_unchanged_folders_are_scanned_again_now_and_then(self) -> None:
         stamp, items = self.d._recent_groups["folder:a"]
-        self.d._recent_groups["folder:a"] = (stamp - daemon.RECENT_TTL, items)
+        self.d._recent_groups["folder:a"] = (stamp - common.RECENT_TTL, items)
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [], "watched: a long while yet")
         self.f.watching = False
@@ -98,7 +99,7 @@ class IdleWork(MockedJobs):
         self.scanned.clear()
         self.f.watching = True
         stamp, items = self.d._recent_groups["folder:a"]
-        self.d._recent_groups["folder:a"] = (stamp - daemon.LOCAL_RECENT_TTL, items)
+        self.d._recent_groups["folder:a"] = (stamp - common.LOCAL_RECENT_TTL, items)
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
 
@@ -123,7 +124,7 @@ class IdleWork(MockedJobs):
             self.d._sleep = AsyncMock(side_effect=lambda _: self.d._stop.set())
             await self.d._slow_loop()
 
-        with patch.object(daemon, "_count_files", count):
+        with patch.object(periodic, "_count_files", count):
             await loop_once()
             self.assertEqual(count.call_count, 1, "once on start")
             await self.sync({"success": True})
@@ -132,7 +133,7 @@ class IdleWork(MockedJobs):
             await self.sync({"success": True}, copied=1)
             await loop_once()
             self.assertEqual(count.call_count, 2)
-            self.d._backups_counted -= daemon.BACKUP_COUNT_TTL
+            self.d._backups_counted -= common.BACKUP_COUNT_TTL
             await loop_once()
             self.assertEqual(count.call_count, 3, "and now and then")
 

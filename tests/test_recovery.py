@@ -1436,7 +1436,7 @@ class WorkOfflineDrives(OfflineSwitch):
 class RealBisyncRecovery(RecoverySandbox):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        retry_sleep = patch("guac.daemon.BISYNC_RETRY_SLEEP", 0.5)
+        retry_sleep = patch("guac.daemon.syncing.BISYNC_RETRY_SLEEP", 0.5)
         retry_sleep.start()
         self.addCleanup(retry_sleep.stop)
         self.f.initialized = False
