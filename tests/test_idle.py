@@ -22,7 +22,7 @@ from guac import recent
 from guac.daemon import SyncWorker, common, periodic
 from guac.inotify import IN_CLOSE_WRITE, Event
 
-from tests.test_recovery import MockedJobs
+from tests.recovery_sandbox import MockedJobs
 
 
 class IdleWork(MockedJobs):
