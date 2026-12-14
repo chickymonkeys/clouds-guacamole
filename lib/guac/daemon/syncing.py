@@ -6,7 +6,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-from .. import bisync, config, filters, paths, providers, util
+from .. import bisync, config, filters, paths, providers, sync_failure, util
 from ..rc import RcError, RcUnavailable
 from .common import (
     BISYNC_RETRIES,
@@ -23,7 +23,6 @@ from .common import (
     Folder,
     _parse_conflicts,
     _stats_speed,
-    _transient_failure,
 )
 from .core import DaemonCore
 from .fsops import _ensure_link, _write_filters
@@ -444,187 +443,44 @@ class SyncingMixin(DaemonCore):
                 f" [{len(conflicts)} conflict(s)]" if conflicts else "",
             )
         else:
-            critical = next(
-                (
-                    line
-                    for line in (err + "\n" + text).splitlines()
-                    if "critical error:" in line.lower()
+            d = sync_failure.diagnose(
+                err,
+                text,
+                sync_failure.Run(
+                    remote=f.remote,
+                    path=f.path,
+                    initialized=f.initialized,
+                    resync_reason=f.resync_reason,
+                    was_resync=was_resync,
+                    recovery_attempted=f.recovery_attempted,
                 ),
-                "",
             )
-            detail = util.clean_error(critical or err or text)
-            blob = (err + "\n" + critical + "\n" + text[-6000:]).lower()
-            transient = _transient_failure(blob)
-            # The whole output: the cause often comes long before the critical line
-            # Without the tries bisync made again: an error a retry fixed isn't why it stopped
-            last = bisync.drop_retried(text)
-            changed = bisync.changed_under_sync(last, err)
-            other = bisync.other_sync_error(last, err)
-            if changed is None and not other:
-                # A last try that only repeats the consequence ("not deleting files as there
-                # were IO errors": bisync's retries through rc before the stats group fix).
-                # Then the earlier tries are all there is to go by, for either kind of error
-                changed = bisync.changed_under_sync(text, err)
-                other = bisync.other_sync_error(text, err)
-            # The file changing is the cause only when nothing else failed too
-            if other:
-                changed = None
             log.warning(
                 "sync %s failed: %s%s",
                 f.id,
-                detail,
-                f" ({transient})"
-                if transient
+                d.detail,
+                f" ({d.transient})"
+                if d.transient
                 else (
                     " (a file changed while it was copied)"
-                    if changed is not None
+                    if d.changed is not None
                     else ""
                 ),
             )
-            if (
-                "run with --force" in blob
-                or "too many deletes" in blob
-                or "safety abort" in blob
-            ):
-                self._folder_attention(
-                    f,
-                    "safety",
-                    "Safety stop: most files changed or were deleted on one side. "
-                    + (
-                        "Check both copies, then choose Resync (restores, never deletes)."
-                        if f.resync_reason or not f.initialized
-                        else "Check both copies, then choose Sync anyway (applies it) or Resync (restores, never deletes)."
-                    ),
-                )
-            elif "cannot sync to an empty directory" in blob:
-                self._folder_attention(
-                    f,
-                    "empty",
-                    "One side is empty, so nothing was synced. "
-                    "Resync restores files to the empty side."
-                    + (
-                        ""
-                        if f.resync_reason or not f.initialized
-                        else " Sync anyway would empty the other side too."
-                    ),
-                )
-            elif "file name too long" in blob:
-                self._folder_attention(
-                    f,
-                    "too_long",
-                    "The paths are too long for bisync's state files. "
-                    "Keep a folder higher up, or use a shorter local path.",
-                )
-            elif "prior lock file found" in blob:
+            if d.action == "attention":
+                self._folder_attention(f, d.code, d.message)
+                if d.repair_after:
+                    f.resync_reason = f.resync_reason or "recover"
+            elif d.action == "lock":
                 f.retry_at = now + 90
-                f.error, f.error_kind = (
-                    "Waiting for a previous sync to release its lock",
-                    "lock",
-                )
-            elif "directory not found" in blob and f.path and f.remote.lower() in blob:
-                self._folder_attention(
-                    f,
-                    "remote_missing",
-                    f"The cloud folder '{f.path}' was not found. It may have been moved or deleted.",
-                )
+                f.error, f.error_kind = d.message, "lock"
+            elif d.action == "changed":
+                self._retry_once_settled(f, d.changed or "", was_resync, text, now)
+            elif d.action == "repair":
+                f.resync_reason, f.retry_at = "recover", now + 2
+                f.error = f.error_kind = ""
             else:
-                kind = transient or util.classify_error(blob)
-                if kind == "auth":
-                    self._folder_attention(
-                        f,
-                        "auth",
-                        "Sign-in expired or was revoked. Reconnect this account.",
-                    )
-                    if "must run --resync" in blob:
-                        f.resync_reason = f.resync_reason or "recover"
-                elif kind not in ("network", "rate") and changed is not None:
-                    # A file saved again every time this sync copied it. Nothing is broken:
-                    # once the edits settle, an ordinary sync takes the newer copy over, from
-                    # the listings this one began with. A resync now would meet the same edits
-                    # mid-copy and fail as a repair. A resync that met them stays pending.
-                    if not was_resync:
-                        self._record_stopped_sync(f, text)
-                    # Counted by its own kind: a backoff left by a network outage isn't a streak
-                    streak = f.error_kind in ("busy", "changing")
-                    stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
-                    # "Sync anyway" still applies once the edits settle, for one retry: after
-                    # that, what the user agreed to may no longer be what it would apply
-                    f.force_next = f.force_next or (f.run_forced and not streak)
-                    if streak:
-                        # A restart or a resume forgets the backoff, not the streak
-                        f.backoff = min(
-                            max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF
-                        )
-                    else:
-                        f.backoff = CHANGED_RETRY
-                    f.retry_at = now + f.backoff
-                    name = f" ({util.neutralize_controls(changed)})" if changed else ""
-                    if stuck:
-                        # Still at the longest wait, some ten minutes on: a file never quiet, or
-                        # a cloud that changes what it stores. Waiting won't fix either
-                        f.error = (
-                            f"A file never matches its copy in the cloud{name}: it keeps "
-                            "changing, or the cloud changes it on upload. "
-                            "Retrying every 5 minutes."
-                        )
-                        f.error_kind = "changing"
-                    elif streak:
-                        f.error = (
-                            f"A file keeps changing while it syncs{name}. "
-                            "Trying again once it settles."
-                        )
-                        f.error_kind = "busy"
-                    else:
-                        # Once is an edit landing mid-upload: not worth showing
-                        f.error, f.error_kind = "", "busy"
-                elif kind not in ("network", "rate") and (
-                    was_resync
-                    or "must run --resync" in blob
-                    or "cannot find prior" in blob
-                    # --recover found the listings set aside and their backups don't match each
-                    # other. bisync calls it retryable, but every retry reads the same backups:
-                    # a name stored NFC in the cloud and NFD on disk fails this check for ever.
-                    or "path1 and path2 are out of sync" in blob
-                    or "md5 hash not found" in blob
-                ):
-                    if was_resync or f.recovery_attempted:
-                        self._folder_attention(
-                            f,
-                            "resync_failed",
-                            "Could not repair the sync state: "
-                            + detail
-                            + ". Check both copies, then choose Resync to try again. Nothing will be deleted.",
-                        )
-                    else:
-                        f.resync_reason, f.retry_at = "recover", now + 2
-                        f.error = f.error_kind = ""
-                else:
-                    # Never a resync, even after "must run --resync": a connection lost during
-                    # a transfer sets the listings aside, and --recover puts them back on the
-                    # next ordinary sync. A resync would bring back files deleted since the
-                    # last sync. Should the backups be gone, that sync says so and repairs.
-                    if not was_resync:
-                        self._record_stopped_sync(f, text)
-                    if f.error_kind in ("busy", "changing"):
-                        # The waits for a changing file aren't this error's to double
-                        f.backoff = 0
-                    if kind == "rate":
-                        f.backoff = min(max(f.backoff * 2, 120.0), 1800.0)
-                        detail = self._shared_client_note(f.remote) or detail
-                    elif kind == "network":
-                        # Without a route no quick retry can work, and it coming back wakes
-                        # the folder. Never stop trying: the route check can be wrong.
-                        f.backoff = (
-                            min(max(f.backoff * 2, 30.0), NETWORK_MAX_BACKOFF)
-                            if self.online
-                            else NETWORK_MAX_BACKOFF
-                        )
-                    elif "retryable" in blob or "please try again" in blob:
-                        f.backoff = 30.0
-                    else:
-                        f.backoff = min(max(f.backoff * 2, 60.0), 1800.0)
-                    f.retry_at = now + f.backoff
-                    f.error, f.error_kind = detail, kind
+                self._retry_later(f, d, was_resync, text, now)
             # Whatever started this sync, it is tried again then and not on the next timer
             if f.retry_at > now:
                 f.next_due = min(f.next_due, f.retry_at)
@@ -635,6 +491,83 @@ class SyncingMixin(DaemonCore):
             self._recent_changed(f"folder:{f.id}", 1)
         self.mark()
         self.wake()
+
+    def _retry_once_settled(
+        self, f: Folder, changed: str, was_resync: bool, output: str, now: float
+    ) -> None:
+        """A file saved again every time this sync copied it. Nothing is broken: once the
+        edits settle, an ordinary sync takes the newer copy over, from the listings this one
+        began with. A resync now would meet the same edits mid-copy and fail as a repair. A
+        resync that met them stays pending."""
+        if not was_resync:
+            self._record_stopped_sync(f, output)
+        # Counted by its own kind: a backoff left by a network outage isn't a streak
+        streak = f.error_kind in ("busy", "changing")
+        stuck = streak and f.backoff >= CHANGED_MAX_BACKOFF
+        # "Sync anyway" still applies once the edits settle, for one retry: after that, what
+        # the user agreed to may no longer be what it would apply
+        f.force_next = f.force_next or (f.run_forced and not streak)
+        if streak:
+            # A restart or a resume forgets the backoff, not the streak
+            f.backoff = min(max(f.backoff * 2, CHANGED_RETRY), CHANGED_MAX_BACKOFF)
+        else:
+            f.backoff = CHANGED_RETRY
+        f.retry_at = now + f.backoff
+        name = f" ({util.neutralize_controls(changed)})" if changed else ""
+        if stuck:
+            # Still at the longest wait, some ten minutes on: a file never quiet, or a cloud
+            # that changes what it stores. Waiting won't fix either
+            f.error = (
+                f"A file never matches its copy in the cloud{name}: it keeps "
+                "changing, or the cloud changes it on upload. "
+                "Retrying every 5 minutes."
+            )
+            f.error_kind = "changing"
+        elif streak:
+            f.error = (
+                f"A file keeps changing while it syncs{name}. "
+                "Trying again once it settles."
+            )
+            f.error_kind = "busy"
+        else:
+            # Once is an edit landing mid-upload: not worth showing
+            f.error, f.error_kind = "", "busy"
+
+    def _retry_later(
+        self: "Daemon",
+        f: Folder,
+        d: sync_failure.Diagnosis,
+        was_resync: bool,
+        output: str,
+        now: float,
+    ) -> None:
+        """Never a resync, even after "must run --resync": a connection lost during a transfer
+        sets the listings aside, and --recover puts them back on the next ordinary sync. A
+        resync would bring back files deleted since the last sync. Should the backups be gone,
+        that sync says so and repairs."""
+        if not was_resync:
+            self._record_stopped_sync(f, output)
+        if f.error_kind in ("busy", "changing"):
+            # The waits for a changing file aren't this error's to double
+            f.backoff = 0
+        detail = d.detail
+        if d.kind == "rate":
+            f.backoff = min(max(f.backoff * 2, 120.0), 1800.0)
+            detail = self._shared_client_note(f.remote) or detail
+        elif d.kind == "network":
+            # Without a route no quick retry can work, and it coming back wakes the folder.
+            # Never stop trying: the route check can be wrong.
+            f.backoff = (
+                min(max(f.backoff * 2, 30.0), NETWORK_MAX_BACKOFF)
+                if self.online
+                else NETWORK_MAX_BACKOFF
+            )
+        elif d.quick:
+            f.backoff = 30.0
+        else:
+            f.backoff = min(max(f.backoff * 2, 60.0), 1800.0)
+        f.retry_at = now + f.backoff
+        f.error, f.error_kind = detail, d.kind
 
     def _record_stopped_sync(self, f: Folder, output: str) -> None:
         """Have the next sync carry on from what a sync that stopped did: put back the listings

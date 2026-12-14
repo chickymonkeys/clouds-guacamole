@@ -18,6 +18,7 @@ import os
 import sys
 
 from .. import paths, util
+from ..sync_failure import transient_failure as _transient_failure
 from .accounts import AccountsMixin
 from .browsing import BrowsingMixin
 from .commands import CommandsMixin
@@ -32,7 +33,6 @@ from .common import (
     UserError,
     _parse_conflicts,
     _stats_speed,
-    _transient_failure,
     clean_remote_name,
     clean_remote_path,
 )

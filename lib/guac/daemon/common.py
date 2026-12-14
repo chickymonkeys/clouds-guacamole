@@ -256,17 +256,6 @@ def _parse_conflicts(text: str) -> list[str]:
     return out
 
 
-def _transient_failure(text: str) -> str:
-    """ "rate" or "network" when bisync's critical error came from throttling or the network.
-
-    bisync ends every critical error with "Must run --resync to recover", so that phrase alone
-    doesn't mean the sync state is broken: a throttled or dropped listing only needs a retry.
-    """
-    critical = "\n".join(l for l in text.splitlines() if "critical error" in l.lower())
-    kind = util.classify_error(critical) if critical else "other"
-    return kind if kind in ("rate", "network") else ""
-
-
 def _stats_speed(stats: dict[str, Any]) -> int:
     """Bytes per second of a core/stats answer.
 
