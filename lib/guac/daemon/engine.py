@@ -2,19 +2,21 @@
 
 import asyncio
 import logging
-import logging.handlers
 import os
 import shutil
 import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import config, paths, providers, util
 from ..rc import RcClient, RcError, RcUnavailable
 from .common import Drive, Folder, SyncWorker
 from .core import DaemonCore
+
+if TYPE_CHECKING:
+    from . import Daemon
 
 log = logging.getLogger("guac")
 
@@ -72,7 +74,7 @@ class EngineMixin(DaemonCore):
         await self._stop_worker(f.id)
         f.stopping = False
 
-    async def _supervise_engine(self) -> None:
+    async def _supervise_engine(self: "Daemon") -> None:
         delay = 1.0
         while not self._stop.is_set():
             self.rclone_bin = self.rclone_bin or shutil.which("rclone")
@@ -208,7 +210,7 @@ class EngineMixin(DaemonCore):
                 raise RuntimeError("rclone did not start in time")
             await asyncio.sleep(0.05)
 
-    async def _after_engine_start(self) -> None:
+    async def _after_engine_start(self: "Daemon") -> None:
         await self.load_remotes()
         for name in list(self.drives):
             self._spawn(self.reconcile_drive(name, force=True))
@@ -227,7 +229,7 @@ class EngineMixin(DaemonCore):
         except OSError:
             return None
 
-    async def load_remotes(self) -> None:
+    async def load_remotes(self: "Daemon") -> None:
         try:
             dump = await self.rc("config/dump", timeout=15)
         except RcError as e:

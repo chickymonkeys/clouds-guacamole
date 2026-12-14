@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.dont_write_bytecode = True
@@ -18,7 +19,7 @@ sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
 from guac import recent
-from guac.daemon import common, periodic
+from guac.daemon import SyncWorker, common, periodic
 from guac.inotify import IN_CLOSE_WRITE, Event
 
 from tests.test_recovery import MockedJobs
@@ -30,9 +31,9 @@ class IdleWork(MockedJobs):
         self.scanned: list[str] = []
         scan = recent.from_local_folder
 
-        def counted(local: str, *args: object) -> list[dict]:
+        def counted(local: str, remote: str, path: str, limit: int) -> list[dict]:
             self.scanned.append(local)
-            return scan(local, *args)
+            return scan(local, remote, path, limit)
 
         spy = patch.object(recent, "from_local_folder", counted)
         spy.start()
@@ -45,7 +46,7 @@ class IdleWork(MockedJobs):
 
     async def sync(self, result: dict, copied: int = 0) -> None:
         """A sync that ends with this result, having copied this many files."""
-        self.d.workers["a"] = SimpleNamespace(rcc=None)
+        self.d.workers["a"] = cast(SyncWorker, SimpleNamespace(rcc=None))
 
         async def rc(method: str, params: dict, **kw: object) -> dict:
             return {"transfers": copied} if method == "core/stats" else {"jobid": 1}

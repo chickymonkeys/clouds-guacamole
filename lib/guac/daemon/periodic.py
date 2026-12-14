@@ -2,13 +2,12 @@
 
 import asyncio
 import logging
-import logging.handlers
 import os
 import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import config, filters, paths, recent, util
 from ..rc import RcError
@@ -27,13 +26,16 @@ from .common import (
 from .core import DaemonCore
 from .fsops import _count_files, _prune_backups
 
+if TYPE_CHECKING:
+    from . import Daemon
+
 log = logging.getLogger("guac")
 
 
 class PeriodicMixin(DaemonCore):
     # ------------------------------------------------------------------ periodic work
 
-    async def _ticker(self) -> None:
+    async def _ticker(self: "Daemon") -> None:
         while not self._stop.is_set():
             active = (
                 any(f.job_id for f in self.folders.values())
@@ -57,7 +59,7 @@ class PeriodicMixin(DaemonCore):
             except Exception:
                 log.exception("tick failed")
 
-    async def _tick(self) -> None:
+    async def _tick(self: "Daemon") -> None:
         now = time.time()
         offset = self._boottime_offset()
         if offset - self._boot_offset > 20:
@@ -233,7 +235,7 @@ class PeriodicMixin(DaemonCore):
                 q["at"] = 0
         self.wake()
 
-    async def _slow_loop(self) -> None:
+    async def _slow_loop(self: "Daemon") -> None:
         while not self._stop.is_set():
             await self._sleep(5)
             if self.engine_state != "running":
@@ -287,7 +289,7 @@ class PeriodicMixin(DaemonCore):
             self._global_filters = ""
         self._global_md5 = filters.digest(self._global_filters)
 
-    def _global_filters_changed(self) -> None:
+    def _global_filters_changed(self: "Daemon") -> None:
         """filters.txt was edited, here or by hand: folders without their own list resync."""
         old = self._global_md5
         self._read_global_filters()
@@ -329,7 +331,7 @@ class PeriodicMixin(DaemonCore):
             # Changed and changed back before any sync used it
             f.resync_reason = ""
 
-    def _filters_changed(self, f: Folder) -> None:
+    def _filters_changed(self: "Daemon", f: Folder) -> None:
         self._check_filters(f)
         # Folders newly synced (or no longer) are watched (or not) from now on
         if f.watching or f.id in self._folder_wds:

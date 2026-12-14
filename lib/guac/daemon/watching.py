@@ -3,9 +3,9 @@
 import asyncio
 import errno
 import logging
-import logging.handlers
 import os
 import time
+from typing import TYPE_CHECKING
 
 from ..inotify import (
     IN_CLOSE_WRITE,
@@ -21,6 +21,9 @@ from ..inotify import (
 from .common import _IGNORED_EVENT_RE, MAX_WATCH_DIRS, Folder
 from .core import DaemonCore
 from .fsops import _collect_dirs, _relative
+
+if TYPE_CHECKING:
+    from . import Daemon
 
 log = logging.getLogger("guac")
 
@@ -39,17 +42,17 @@ class WatchingMixin(DaemonCore):
             return
         asyncio.get_running_loop().add_reader(self.inotify.fd, self._on_inotify)
 
-    def _watch_folder(self, f: Folder) -> None:
+    def _watch_folder(self: "Daemon", f: Folder) -> None:
         self._spawn(self._add_watches(f.id, f.local))
 
-    def _ensure_watching(self, f: Folder) -> None:
+    def _ensure_watching(self: "Daemon", f: Folder) -> None:
         """Also a folder that went away and came back, which no first sync will rewatch. If
         it was moved, the watches that followed it there must go."""
         if not f.watching and not f.watch_error:
             self._unwatch_folder(f.id)
             self._watch_folder(f)
 
-    async def _add_watches(self, fid: str, top: str) -> None:
+    async def _add_watches(self: "Daemon", fid: str, top: str) -> None:
         f = self.folders.get(fid)
         if f is None or self.inotify is None:
             if f is not None:
@@ -94,7 +97,7 @@ class WatchingMixin(DaemonCore):
                 except OSError:
                     pass
 
-    def _on_inotify(self) -> None:
+    def _on_inotify(self: "Daemon") -> None:
         if self.inotify is None:
             return
         try:
@@ -138,7 +141,7 @@ class WatchingMixin(DaemonCore):
         if touched:
             self.wake()
 
-    def _mark_folder_dirty(self, f: Folder, now: float) -> None:
+    def _mark_folder_dirty(self: "Daemon", f: Folder, now: float) -> None:
         if f.job_id:
             f.dirty_during_run = True
             return

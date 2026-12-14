@@ -2,12 +2,11 @@
 
 import asyncio
 import logging
-import logging.handlers
 import os
 import re
 import signal
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import config, paths, providers, util
 from ..rc import RcError
@@ -19,13 +18,16 @@ from .common import (
 )
 from .core import DaemonCore
 
+if TYPE_CHECKING:
+    from . import Daemon
+
 log = logging.getLogger("guac")
 
 
 class AccountsMixin(DaemonCore):
     # --- accounts
 
-    async def cmd_client_guide(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_client_guide(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Steps to create an own OAuth client, by provider id or by an existing drive's name."""
         rtype = str(args.get("provider") or "")
         if args.get("remote"):
@@ -35,7 +37,7 @@ class AccountsMixin(DaemonCore):
             raise UserError("rclone has no own-client setup for this kind of drive")
         return {"guide": guide}
 
-    async def cmd_dismiss_hint(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_dismiss_hint(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         d = self._drive(args)
         code = str(args.get("code") or "")
         if not any(
@@ -182,7 +184,7 @@ class AccountsMixin(DaemonCore):
         self.cfg["remotes"][name] = entry
         self.save_cfg()
 
-    async def cmd_add_oauth(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_add_oauth(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         provider_id = str(args.get("provider", ""))
         meta = providers.PROVIDERS.get(provider_id)
@@ -247,7 +249,9 @@ class AccountsMixin(DaemonCore):
             self._end_auth(error=str(e))
             raise
 
-    async def cmd_add_credentials(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_add_credentials(
+        self: "Daemon", args: dict[str, Any]
+    ) -> dict[str, Any]:
         self._need_engine()
         provider_id = str(args.get("provider", ""))
         meta = providers.PROVIDERS.get(provider_id)
@@ -345,7 +349,7 @@ class AccountsMixin(DaemonCore):
             self._end_auth(error=str(e))
             raise
 
-    async def cmd_set_client_id(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_set_client_id(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Re-authorize a drive with the user's own OAuth client (fixes shared-client rate limits)."""
         self._need_engine()
         d = self._drive(args)
@@ -396,7 +400,7 @@ class AccountsMixin(DaemonCore):
             self._end_auth(error=str(e))
             raise
 
-    async def cmd_reconnect(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_reconnect(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Run the browser sign-in again for an existing OAuth drive (expired or revoked token)."""
         self._need_engine()
         d = self._drive(args)
@@ -451,7 +455,7 @@ class AccountsMixin(DaemonCore):
         client_secret = str(conf.get("client_secret", "") or "")
         return await self._authorize(rtype, client_id, client_secret)
 
-    async def cmd_remove_remote(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_remove_remote(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         d = self._drive(args)
         for f in [f for f in self.folders.values() if f.remote == d.name]:

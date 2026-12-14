@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import logging.handlers
 import os
 import re
 import shutil
@@ -12,13 +11,16 @@ import struct
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__, config, paths, util
 from ..rc import RcError
 from .common import _SYSTEM_DIRS, Client, Drive, Folder, UserError
 from .core import DaemonCore
 from .fsops import _kernel_path, _remove_empty_dir
+
+if TYPE_CHECKING:
+    from . import Daemon
 
 log = logging.getLogger("guac")
 
@@ -27,7 +29,7 @@ class CommandsMixin(DaemonCore):
     # ------------------------------------------------------------------ client protocol
 
     async def _handle_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self: "Daemon", reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         sock = writer.get_extra_info("socket")
         try:
@@ -146,10 +148,10 @@ class CommandsMixin(DaemonCore):
     async def cmd_ping(self, args: dict[str, Any]) -> dict[str, Any]:
         return {"pong": True, "version": __version__}
 
-    async def cmd_state(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_state(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         return {"state": self.build_state()}
 
-    async def cmd_touch(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_touch(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """The panel opened: freshen cheap things now, stale quotas in the background."""
         now = time.time()
         if now - self._recent_at > 10:
@@ -180,7 +182,7 @@ class CommandsMixin(DaemonCore):
         )
         return {"lines": tail, "path": str(path)}
 
-    async def cmd_set_setting(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_set_setting(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         key = str(args.get("key", ""))
         if key not in config.SETTABLE:
             raise UserError(f"Unknown setting '{key}'")
@@ -253,7 +255,7 @@ class CommandsMixin(DaemonCore):
                 "Working offline; nothing connects until you go back online"
             )
 
-    async def cmd_stream(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_stream(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         d = self._drive(args)
         on = bool(args.get("on", True))
@@ -282,7 +284,7 @@ class CommandsMixin(DaemonCore):
             else f"{d.name} is not streaming"
         }
 
-    async def cmd_stream_all(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_stream_all(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         on = bool(args.get("on", True))
         if on:
@@ -311,7 +313,7 @@ class CommandsMixin(DaemonCore):
             )
         }
 
-    async def cmd_retry(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_retry(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         d = self._drive(args)
         d.retry_at, d.backoff = 0, 0
         if d.mount_state in ("error", "waiting"):
@@ -319,7 +321,9 @@ class CommandsMixin(DaemonCore):
         await self.reconcile_drive(d.name, force=True, wait=True)
         return {"message": d.error or f"{d.name}: {d.mount_state}"}
 
-    async def cmd_unmount_anyway(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_unmount_anyway(
+        self: "Daemon", args: dict[str, Any]
+    ) -> dict[str, Any]:
         """For a drive held up on its way offline by open files, or by uploads with no network
         to finish on. Its own switch stays on, so it comes back with the others, and rclone
         keeps what didn't upload and sends it from the cache the next time it mounts."""
@@ -332,7 +336,7 @@ class CommandsMixin(DaemonCore):
                 await self._unmount(d, force=True)
         return {"message": f"Disconnected {d.name}"}
 
-    async def cmd_takeover(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_takeover(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         self._need_online()
         d = self._drive(args)
@@ -360,7 +364,7 @@ class CommandsMixin(DaemonCore):
             raise UserError(d.error or "Could not take over the mount")
         return {"message": f"{d.name} is now streamed by Guacamole"}
 
-    async def cmd_set_drive(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_set_drive(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         d = self._drive(args)
         rc = self.remote_cfg(d.name)
         if "label" in args:

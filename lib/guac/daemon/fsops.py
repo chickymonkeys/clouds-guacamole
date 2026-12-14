@@ -1,7 +1,6 @@
 """Filesystem work guacd hands to its threads: mount points, folders, filters, backups."""
 
 import logging
-import logging.handlers
 import os
 import re
 import shutil

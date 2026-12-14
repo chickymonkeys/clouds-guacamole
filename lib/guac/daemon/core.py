@@ -4,7 +4,6 @@ starting and stopping."""
 import asyncio
 import concurrent.futures
 import logging
-import logging.handlers
 import os
 import shutil
 import signal
@@ -12,12 +11,15 @@ import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__, config, filters, paths, providers, util
 from ..inotify import Inotify
 from ..rc import RcClient, RcError
 from .common import CLIENT_LINE_LIMIT, Client, Drive, Folder, SyncWorker, _batch_result
+
+if TYPE_CHECKING:
+    from . import Daemon
 
 log = logging.getLogger("guac")
 
@@ -251,7 +253,7 @@ class DaemonCore:
 
     # ------------------------------------------------------------------ lifecycle
 
-    async def run(self) -> int:
+    async def run(self: "Daemon") -> int:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._stop.set)
@@ -299,7 +301,7 @@ class DaemonCore:
         except (OSError, asyncio.TimeoutError) as e:
             log.warning("could not create %s: %s", self.local_root(), e)
 
-    async def reload(self) -> None:
+    async def reload(self: "Daemon") -> None:
         was_offline = self.cfg["work_offline"]
         self.cfg = config.load()
         await self.load_remotes()
@@ -310,7 +312,7 @@ class DaemonCore:
             self._spawn(self.reconcile_drive(name))
         self.mark()
 
-    async def _start_server(self) -> asyncio.AbstractServer:
+    async def _start_server(self: "Daemon") -> asyncio.AbstractServer:
         paths.ensure_runtime_dir()
         sock_path = paths.daemon_socket()
         try:
@@ -326,7 +328,7 @@ class DaemonCore:
         os.chmod(sock_path, 0o600)
         return server
 
-    async def _shutdown(self) -> None:
+    async def _shutdown(self: "Daemon") -> None:
         await asyncio.gather(
             *(self._cancel_sync(f) for f in list(self.folders.values()) if f.job_id)
         )

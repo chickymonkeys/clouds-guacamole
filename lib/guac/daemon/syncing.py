@@ -2,10 +2,9 @@
 
 import asyncio
 import logging
-import logging.handlers
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import bisync, config, filters, paths, providers, util
 from ..rc import RcError, RcUnavailable
@@ -29,13 +28,16 @@ from .common import (
 from .core import DaemonCore
 from .fsops import _ensure_link, _write_filters
 
+if TYPE_CHECKING:
+    from . import Daemon
+
 log = logging.getLogger("guac")
 
 
 class SyncingMixin(DaemonCore):
     # ------------------------------------------------------------------ folders kept local
 
-    def _rebuild_folders(self) -> None:
+    def _rebuild_folders(self: "Daemon") -> None:
         seen = set()
         now = time.time()
         for rname, r in self.cfg["remotes"].items():
@@ -179,7 +181,7 @@ class SyncingMixin(DaemonCore):
             return 1.0
         return min(max(due_at - now, 0.05), SCHEDULER_MAX_SLEEP)
 
-    async def _scheduler(self) -> None:
+    async def _scheduler(self: "Daemon") -> None:
         sleep = SCHEDULER_MAX_SLEEP
         while not self._stop.is_set():
             try:
@@ -193,7 +195,7 @@ class SyncingMixin(DaemonCore):
             await self._start_due_folders()
             sleep = self._scheduler_sleep(time.time())
 
-    async def _start_due_folders(self) -> None:
+    async def _start_due_folders(self: "Daemon") -> None:
         now = time.time()
         # Kept folders never overlap (see _validate_local) and each sync has its own rclone
         # process, so folders of the same drive sync side by side
@@ -226,7 +228,7 @@ class SyncingMixin(DaemonCore):
             if started:
                 running.append(f)
 
-    async def _start_sync(self, f: Folder) -> bool:
+    async def _start_sync(self: "Daemon", f: Folder) -> bool:
         now = time.time()
         try:
             exists = await self.fs(os.path.isdir, f.local, timeout=5)
@@ -316,7 +318,7 @@ class SyncingMixin(DaemonCore):
         self.mark()
         return bool(f.job_id)
 
-    async def _poll_job(self, f: Folder) -> None:
+    async def _poll_job(self: "Daemon", f: Folder) -> None:
         if f.stopping:
             return
         group = SYNC_STATS_GROUP
@@ -374,7 +376,7 @@ class SyncingMixin(DaemonCore):
             return
         await self._finish_sync(f, js)
 
-    async def _finish_sync(self, f: Folder, js: dict[str, Any]) -> None:
+    async def _finish_sync(self: "Daemon", f: Folder, js: dict[str, Any]) -> None:
         group = SYNC_STATS_GROUP
         changes = checks = 0
         w = self.workers.get(f.id)

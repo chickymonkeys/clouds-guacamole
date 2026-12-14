@@ -5,7 +5,6 @@ import asyncio
 import fnmatch
 import json
 import logging
-import logging.handlers
 import os
 import re
 import urllib.request

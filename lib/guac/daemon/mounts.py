@@ -2,11 +2,10 @@
 
 import asyncio
 import logging
-import logging.handlers
 import shutil
 import subprocess
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import util
 from ..rc import RcError
@@ -19,6 +18,9 @@ from .fsops import (
     _remove_empty_dir,
     _top_dirs,
 )
+
+if TYPE_CHECKING:
+    from . import Daemon
 
 log = logging.getLogger("guac")
 
@@ -36,7 +38,7 @@ class MountsMixin(DaemonCore):
         )
 
     async def reconcile_drive(
-        self, name: str, force: bool = False, wait: bool = False
+        self: "Daemon", name: str, force: bool = False, wait: bool = False
     ) -> None:
         d = self.drives.get(name)
         if d is None or self.engine_state != "running":
@@ -76,7 +78,7 @@ class MountsMixin(DaemonCore):
                     d.mount_state, d.error, d.error_kind = "off", "", ""
                     self.mark()
 
-    async def _mount(self, d: Drive) -> None:
+    async def _mount(self: "Daemon", d: Drive) -> None:
         mp = str(self.desired_mount_point(d.name))
         d.mount_state, d.error, d.error_kind = "mounting", "", ""
         self.mark()

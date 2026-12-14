@@ -2,13 +2,12 @@
 
 import asyncio
 import logging
-import logging.handlers
 import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import config, filters, paths, providers, util
 from .common import (
@@ -22,13 +21,16 @@ from .common import (
 from .core import DaemonCore
 from .fsops import _dir_nonempty, _list_dirs, _session_name_length, _write_filters
 
+if TYPE_CHECKING:
+    from . import Daemon
+
 log = logging.getLogger("guac")
 
 
 class BrowsingMixin(DaemonCore):
     # --- browsing and folders kept local
 
-    async def cmd_browse(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_browse(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         d = self._drive(args)
         path = clean_remote_path(args.get("path", ""))
@@ -105,7 +107,7 @@ class BrowsingMixin(DaemonCore):
             "truncated": len(dirs) >= MAX_BROWSE_ENTRIES,
         }
 
-    async def cmd_folder_size(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_folder_size(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         self._need_engine()
         d = self._drive(args)
         path = clean_remote_path(args.get("path", ""))
@@ -155,7 +157,7 @@ class BrowsingMixin(DaemonCore):
                     f"That overlaps '{f.path or '/'}' on {remote}, which is already kept local"
                 )
 
-    async def cmd_add_folder(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_add_folder(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         d = self._drive(args)
         rpath = clean_remote_path(args.get("path", ""))
         raw_local = str(args.get("local") or "").strip()
@@ -202,7 +204,7 @@ class BrowsingMixin(DaemonCore):
             msg += ". It first syncs when you go back online"
         return {"id": fid, "local": str(local), "message": msg}
 
-    async def cmd_remove_folder(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_remove_folder(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         f = self._folder(args)
         if f.job_id:
             await self._cancel_sync(f)
@@ -241,7 +243,7 @@ class BrowsingMixin(DaemonCore):
         self.mark()
         return {"message": message}
 
-    async def cmd_pause_folder(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_pause_folder(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Pause: no rclone runs for the folder until resumed, so it can be worked on offline.
 
         Local edits are still watched, so resuming knows they wait. Resuming runs one normal
@@ -279,7 +281,7 @@ class BrowsingMixin(DaemonCore):
         self.mark()
         return {"message": message}
 
-    def _catch_up(self, f: Folder) -> None:
+    def _catch_up(self: "Daemon", f: Folder) -> None:
         """Sync at the first chance, whatever error or backoff was pending before, and without
         waiting for local edits to settle."""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
@@ -287,7 +289,7 @@ class BrowsingMixin(DaemonCore):
         self._skip_settling(f)
         self._ensure_watching(f)
 
-    def _catch_up_folders(self) -> int:
+    def _catch_up_folders(self: "Daemon") -> int:
         """A folder that was failing tries again at once. The others keep their place in the
         schedule: edits go out by themselves, and a check that fell due runs now, but checking
         everything regardless costs a full listing of every folder, minutes on a big one, and
@@ -304,7 +306,7 @@ class BrowsingMixin(DaemonCore):
         self.wake()
         return paused
 
-    def _stop_syncs_for_offline(self) -> None:
+    def _stop_syncs_for_offline(self: "Daemon") -> None:
         """Also runs on every tick, for a sync that was still starting as the switch went off."""
         if not self.cfg["work_offline"]:
             return
@@ -312,7 +314,7 @@ class BrowsingMixin(DaemonCore):
             if f.job_id and not f.stopping:
                 self._spawn(self._stop_sync_for_offline(f))
 
-    async def _stop_sync_for_offline(self, f: Folder) -> None:
+    async def _stop_sync_for_offline(self: "Daemon", f: Folder) -> None:
         await self._cancel_sync(f)
         self._keep_changes_waiting(f)
         f.next_due = 0  # it never finished looking, whatever the schedule says
@@ -320,7 +322,7 @@ class BrowsingMixin(DaemonCore):
         self.mark()
         self.wake()  # back online meanwhile: it's free to start again
 
-    def _back_online(self) -> int:
+    def _back_online(self: "Daemon") -> int:
         """Drives and folders pick up at once, whatever backoff was pending. How many folders
         stay paused."""
         for d in self.drives.values():
@@ -330,7 +332,7 @@ class BrowsingMixin(DaemonCore):
             self._spawn(self.reconcile_drive(d.name, force=True))
         return self._catch_up_folders()
 
-    def _work_offline_changed(self, was_offline: bool) -> str:
+    def _work_offline_changed(self: "Daemon", was_offline: bool) -> str:
         """Stops everything that reaches the cloud by itself, until turned off. Each folder's
         own pause and each drive's own switch stay as they are, so exactly what was on comes
         back and nothing about them is rewritten. A running sync winds down at once, since a
@@ -363,7 +365,7 @@ class BrowsingMixin(DaemonCore):
         message = "Back online; catching up now" if catching_up else "Back online"
         return message + (f" ({paused} paused)" if paused else "")
 
-    async def cmd_set_folder(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_set_folder(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         f = self._folder(args)
         if "label" in args:
             label = str(args.get("label") or "").strip()
@@ -375,7 +377,7 @@ class BrowsingMixin(DaemonCore):
         self.mark()
         return {"message": "Saved"}
 
-    async def cmd_set_excludes(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_set_excludes(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Never-synced patterns: filters.txt's without an id, else that folder's own list
         (an empty one goes back to filters.txt). Either way the folders whose rules change
         resync once, safely."""
@@ -414,7 +416,7 @@ class BrowsingMixin(DaemonCore):
             "excludes": f.excludes,
         }
 
-    async def cmd_sync_now(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_sync_now(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         targets = (
             [self._folder(args)] if args.get("id") else list(self.folders.values())
         )
@@ -463,7 +465,7 @@ class BrowsingMixin(DaemonCore):
             "message": "Syncing now" + (f" ({', '.join(skipped)})" if skipped else "")
         }
 
-    async def cmd_resolve(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_resolve(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """Act on a folder that needs attention: force (apply), resync (restore, never deletes), dismiss."""
         f = self._folder(args)
         action = str(args.get("action", ""))
@@ -501,7 +503,9 @@ class BrowsingMixin(DaemonCore):
             }[action]
         }
 
-    async def cmd_clear_conflicts(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def cmd_clear_conflicts(
+        self: "Daemon", args: dict[str, Any]
+    ) -> dict[str, Any]:
         f = self._folder(args)
         f.conflicts = []
         self._persist_folder(f)
