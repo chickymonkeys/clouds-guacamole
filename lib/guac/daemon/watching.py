@@ -79,15 +79,16 @@ class WatchingMixin(DaemonCore):
             f.watched_since = time.monotonic()
 
     async def _add_watches(self: "Daemon", f: Folder, top: str) -> None:
+        complete = False  # also if the pass raises: what it missed is unknown
         try:
             complete = await self._watch_dirs(f, top)
         finally:
             f.watch_pending -= 1
-        if not complete:
-            f.watch_complete = False
-            if top == f.local:
-                f.watch_retry_at = time.time() + WATCH_RETRY
-        self._watch_changed(f)
+            if not complete:
+                f.watch_complete = False
+                if top == f.local:
+                    f.watch_retry_at = time.time() + WATCH_RETRY
+            self._watch_changed(f)
 
     async def _watch_dirs(self: "Daemon", f: Folder, top: str) -> bool:
         """Whether every directory from top down now has a watch."""

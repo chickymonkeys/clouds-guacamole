@@ -208,6 +208,21 @@ class FullyWatched(MockedJobs):
             await asyncio.gather(*self.d._tasks)
         self.assertEqual(walks, 1)
 
+    async def test_a_watch_pass_that_fails_leaves_the_folder_not_watched_in_full(
+        self,
+    ) -> None:
+        await self.watch()
+        broken = patch.object(watching, "_collect_dirs", side_effect=RuntimeError)
+        with broken, self.assertLogs("guac", "ERROR"):
+            self.d._watch_folder(self.f)
+            await asyncio.gather(*self.d._tasks, return_exceptions=True)
+        # Another pass ending, for a directory made since, vouches for no more than before
+        (self.local / "new").mkdir()
+        self.event(str(self.local), IN_CREATE | IN_ISDIR, "new")
+        await asyncio.gather(*self.d._tasks)
+        self.assertEqual(self.f.watched_since, 0)
+        self.assertFalse(self.f.watch_complete)
+
     async def test_a_failed_read_counts_as_lost_events(self) -> None:
         await self.watch()
 
