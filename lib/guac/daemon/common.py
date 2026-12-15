@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import util
+from ..cloud_changes import FolderIds
 from ..rc import RcClient, RcError
 
 log = logging.getLogger("guac")
@@ -131,6 +132,8 @@ class Cursor:
 
     value: str  # empty: it couldn't be read
     at: float  # time.monotonic(), as watched_since and modify_since it is compared with
+    # On Drive, the folder's items listed after value was read: only their changes count
+    ids: FolderIds | None = None
 
 
 @dataclass

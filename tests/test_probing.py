@@ -33,28 +33,38 @@ from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
 from tests.recovery_sandbox import FakeInotify, MockedJobs
 
+IDS = cloud_changes.FolderIds(frozenset({"f", "x"}), frozenset({"top"}))
+
 
 class Feed:
     """A drive's change feed, saying what each test wants."""
 
     def __init__(self) -> None:
         self.answer: object = "same"  # "same", "changed", or an exception to raise
-        self.calls: list[str] = []  # take, probe, and the syncs, in order
+        self.calls: list[str] = []  # take, probe, list, and the syncs, in order
         self.gate: threading.Event | None = None  # a probe hangs until it is set
         self.taken = 0
+        self.probed_with: list[object] = []  # the IDs each probe was given
+        # (give_up) -> what folder_ids answers, or raises
+        self.listing: Any = lambda give_up: IDS
 
     def take(self, path: str) -> str:
         self.calls.append("take")
         self.taken += 1
         return f"c{self.taken}"
 
-    def probe(self, cursor: str) -> str | None:
+    def probe(self, cursor: str, ids: object = None) -> str | None:
         self.calls.append("probe")
+        self.probed_with.append(ids)
         if self.gate is not None:
             self.gate.wait(10)
         if isinstance(self.answer, BaseException):
             raise self.answer
         return None if self.answer == "changed" else cursor + "+"
+
+    def folder_ids(self, path: str, give_up: Any) -> object:
+        self.calls.append("list")
+        return self.listing(give_up)
 
 
 class Probing(MockedJobs):
@@ -554,6 +564,152 @@ class Scheduler(Probing):
         self.assertLess(self.f.next_due, time.time(), "not pushed back")
         await self.passes()
         self.assertEqual(self.feed.calls[-3:], ["probe", "take", "bisync a"])
+
+
+class DriveIds(Probing):
+    """On Drive, a folder's items listed after its cursor: only their changes count."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.d.remotes["Cloud"]["type"] = "drive"
+
+    async def listed(self, times: int = 1) -> None:
+        """Until the cloud was asked times for listings, or the test fails."""
+        stop = time.monotonic() + 5
+        while self.feed.calls.count("list") < times:
+            self.assertLess(time.monotonic(), stop, "never listed")
+            await asyncio.sleep(0.01)
+
+    async def changed_in_the_cloud(self) -> list[str]:
+        """A timed check the cloud says is needed, run: what was asked for it."""
+        self.feed.answer = "changed"
+        start = len(self.feed.calls)
+        self.assertTrue(await self.check())
+        self.feed.answer = "same"
+        return self.feed.calls[start:]
+
+    async def test_a_routine_check_lists_the_folder_after_its_cursor(self) -> None:
+        self.assertEqual(
+            await self.changed_in_the_cloud(), ["probe", "take", "list", "bisync a"]
+        )
+        self.assertIs(self.f.cursor and self.f.cursor.ids, IDS)
+        for _ in range(2):
+            await self.assert_skipped()
+        self.assertEqual(self.feed.probed_with[-2:], [IDS, IDS], "kept as it moves on")
+
+    async def test_nothing_waiting_on_a_sync_waits_for_a_listing(self) -> None:
+        async def edited() -> None:
+            self.d._mark_folder_dirty(self.f, time.time() - 60)
+
+        async def asked_for() -> None:
+            await self.d.cmd_sync_now({"id": "a"})
+
+        async def resync() -> None:
+            self.f.resync_reason = "manual"
+
+        async def on_dropbox() -> None:
+            self.d.remotes["Cloud"]["type"] = "dropbox"
+            self.f.next_due = time.time() - 1
+            self.feed.answer = "changed"
+
+        for why in (edited, asked_for, resync, on_dropbox):
+            with self.subTest(why=why.__name__):
+                start = len(self.feed.calls)
+                await why()
+                self.assertTrue(await self.check())
+                self.assertEqual(self.feed.calls[start:][-2:], ["take", "bisync a"])
+                self.assertIsNone(self.f.cursor and self.f.cursor.ids)
+                self.d.remotes["Cloud"]["type"] = "drive"
+                self.feed.answer = "same"
+        self.assertIn("list", await self.changed_in_the_cloud(), "but a routine one")
+
+    async def test_an_edit_ends_the_listing_and_its_sync_starts(self) -> None:
+        def listing(give_up: Any) -> object:
+            stop = time.monotonic() + 5
+            while not give_up() and time.monotonic() < stop:
+                time.sleep(0.01)
+            raise cloud_changes.CloudError("given up")
+
+        self.feed.listing = listing
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        await self.listed()
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        started = time.monotonic()
+        with self.assertNoLogs("guac", "INFO"):
+            await asyncio.gather(*self.d._tasks)
+        self.assertLess(time.monotonic() - started, 1)
+        cursor = self.f.next_cursor
+        self.assertEqual(cursor and (cursor.value, cursor.ids), ("c2", None))
+        await self.passes()
+        self.assertEqual(self.feed.calls[-1], "bisync a")
+
+    async def test_a_write_while_it_lists_ends_it_and_its_sync_starts(self) -> None:
+        """A file written and still open: no close, so not dirty, but the cursor goes."""
+
+        def listing(give_up: Any) -> object:
+            stop = time.monotonic() + 5
+            while not give_up() and time.monotonic() < stop:
+                time.sleep(0.01)
+            raise cloud_changes.CloudError("given up")
+
+        self.feed.listing = listing
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        await self.listed()
+        self.d._forget_cursor(self.f)  # as IN_MODIFY does
+        started = time.monotonic()
+        with self.assertNoLogs("guac", "INFO"):
+            await asyncio.gather(*self.d._tasks)
+        self.assertLess(time.monotonic() - started, 1)
+        await self.passes()
+        self.assertEqual(self.feed.calls[-3:], ["take", "list", "bisync a"])
+        self.assertEqual(self.f.next_cursor and self.f.next_cursor.value, "")
+
+    async def test_a_listing_that_fails_or_hangs_keeps_just_the_cursor(self) -> None:
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def fails(give_up: Any) -> object:
+            raise cloud_changes.CloudError("HTTP 500")
+
+        def hangs(give_up: Any) -> object:
+            gate.wait(10)  # deaf to give_up: guacd stops waiting all the same
+            return IDS
+
+        for listing, said in ((fails, "HTTP 500"), (hangs, "no answer in time")):
+            with (
+                self.subTest(said=said),
+                patch("guac.daemon.probing.LIST_TIMEOUT", 0.2),
+                self.assertLogs("guac", "INFO") as logs,
+            ):
+                self.feed.listing = listing
+                calls = await self.changed_in_the_cloud()
+                self.assertEqual(calls[-2:], ["list", "bisync a"])
+                self.assertIsNone(self.f.cursor and self.f.cursor.ids)
+                self.assertIn(
+                    f"sync a: could not list its items in Drive ({said})",
+                    "\n".join(logs.output),
+                )
+
+    async def test_listings_hold_up_no_probe(self) -> None:
+        gate, ran = threading.Event(), []
+        self.addCleanup(gate.set)
+        self.feed.listing = lambda give_up: gate.wait(10) and IDS
+        feed = cast(cloud_changes.Account, self.feed)
+        cursor = self.f.next_cursor = probing.Cursor("c", time.monotonic())
+        listings = [
+            asyncio.ensure_future(self.d._list_ids(self.f, cursor, feed))
+            for _ in range(3)
+        ]
+        await self.listed(3)
+        with patch("guac.daemon.probing.CLOUD_TIMEOUT", 1):
+            await self.d._cloud(ran.append, "a probe's turn")
+        self.assertEqual(ran, ["a probe's turn"])
+        gate.set()
+        self.assertEqual(await asyncio.gather(*listings), [IDS] * 3)
 
 
 class CloudCalls(MockedJobs):
