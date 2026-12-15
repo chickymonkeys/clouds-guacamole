@@ -14,7 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
@@ -212,6 +212,14 @@ class FullyWatched(MockedJobs):
             await self.finish({"success": True})
             await asyncio.gather(*self.d._tasks)
         self.assertEqual(walks, 1)
+
+    async def test_a_failed_read_counts_as_lost_events(self) -> None:
+        await self.watch()
+
+        self.ino.read = Mock(side_effect=OSError(errno.EIO, "I/O error"))
+        self.d._on_inotify()
+        self.assertEqual(self.f.watched_since, 0)
+        self.assertTrue(self.f.dirty_since)
 
     async def test_lost_events_and_lost_watches(self) -> None:
         await self.watch()

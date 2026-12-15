@@ -172,21 +172,16 @@ class WatchingMixin(DaemonCore):
     def _on_inotify(self: "Daemon") -> None:
         if self.inotify is None:
             return
+        now = time.time()
         try:
             events = self.inotify.read()
         except OSError:
+            self._events_lost(now)  # with whatever was read before the error
             return
-        now = time.time()
         touched: set[str] = set()
         for ev in events:
             if ev.mask & IN_Q_OVERFLOW:
-                for f in self.folders.values():
-                    # A directory created meanwhile may have no watch: walked again after
-                    # the sync this sets off
-                    f.watch_complete = False
-                    self._watch_changed(f)
-                    self._mark_folder_dirty(f, now)
-                    self._recent_changed(f"folder:{f.id}", 2)
+                self._events_lost(now)
                 continue
             entry = self._wd.get(ev.wd)
             if entry is None:
@@ -237,6 +232,15 @@ class WatchingMixin(DaemonCore):
             self._recent_changed(f"folder:{fid}", 2)
         if touched:
             self.wake()
+
+    def _events_lost(self: "Daemon", now: float) -> None:
+        """Any folder may have changed meanwhile, and a directory made then may have no
+        watch: each syncs, and is walked again after."""
+        for f in self.folders.values():
+            f.watch_complete = False
+            self._watch_changed(f)
+            self._mark_folder_dirty(f, now)
+            self._recent_changed(f"folder:{f.id}", 2)
 
     def _mark_folder_dirty(self: "Daemon", f: Folder, now: float) -> None:
         if f.job_id:
