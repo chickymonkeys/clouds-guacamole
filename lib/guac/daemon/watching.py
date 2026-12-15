@@ -21,7 +21,7 @@ from ..inotify import (
 )
 from .common import _IGNORED_EVENT_RE, MAX_WATCH_DIRS, Folder
 from .core import DaemonCore
-from .fsops import _collect_dirs, _new_child_dirs, _relative
+from .fsops import _collect_dirs, _dir_id, _new_child_dirs, _relative
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -99,6 +99,8 @@ class WatchingMixin(DaemonCore):
             return matcher.ignored(_relative(d, local), True)
 
         try:
+            if top == f.local:
+                f.local_id = await self.fs(_dir_id, top, timeout=5)
             dirs, complete = await self.fs(
                 _collect_dirs, top, MAX_WATCH_DIRS, skip, timeout=120
             )

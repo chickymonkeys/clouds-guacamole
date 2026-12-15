@@ -83,6 +83,8 @@ class FullyWatched(MockedJobs):
         self.assertEqual(len(self.ino.wds), 4)
         self.assertTrue(self.f.watch_complete)
         self.assertAlmostEqual(self.f.watched_since, time.time(), delta=2)
+        st = self.local.stat()
+        self.assertEqual(self.f.local_id, (st.st_dev, st.st_ino))
 
     async def test_a_directory_missed_is_not_fully_watched(self) -> None:
         for code in (errno.ENOSPC, errno.EACCES, errno.ENOMEM):

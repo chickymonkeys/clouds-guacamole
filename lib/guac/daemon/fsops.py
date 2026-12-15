@@ -124,6 +124,20 @@ def _new_child_dirs(
     return new, complete
 
 
+def _dir_id(path: str) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def _watched_here(local: str, dir_id: tuple[int, int]) -> bool:
+    """Whether local is still the directory that was watched: a parent renamed, or another
+    directory put in its place, tells its watches nothing."""
+    try:
+        return _dir_id(local) == dir_id
+    except OSError:
+        return False
+
+
 def _relative(path: str, top: str) -> str:
     if path.startswith(top + "/"):
         return path[len(top) + 1 :]

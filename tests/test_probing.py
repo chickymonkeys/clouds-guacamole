@@ -7,6 +7,7 @@ python3 tests/test_probing.py
 import asyncio
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -71,10 +72,17 @@ class Probing(MockedJobs):
         self.rc_mock.side_effect = rc
         await self.ready(self.f)
 
-    async def ready(self, f: Folder) -> None:
-        """f fully watched, after a full sync that succeeded: its next check may be left out."""
+    @staticmethod
+    def watched(f: Folder) -> None:
+        """Every directory of f watched, as a watch pass a minute ago would leave it."""
         f.watching = f.watch_complete = True
         f.watched_since = time.time() - 60
+        st = os.stat(f.local)
+        f.local_id = (st.st_dev, st.st_ino)
+
+    async def ready(self, f: Folder) -> None:
+        """f fully watched, after a full sync that succeeded: its next check may be left out."""
+        self.watched(f)
         f.next_due = 0
         self.d._forget_cursor(f)
         await self.passes()
@@ -227,8 +235,8 @@ class Skipping(Probing):
         d._start_worker = AsyncMock(return_value=SimpleNamespace(rcc=None))
         d._stop_worker = AsyncMock()
         self.d, self.f = d, d.folders["a"]
-        self.f.initialized, self.f.watching, self.f.watch_complete = True, True, True
-        self.f.watched_since = time.time() - 60
+        self.f.initialized = True
+        self.watched(self.f)
         d.engine_state = "running"
         await self.assert_runs_without_asking()
         await self.assert_skipped()
@@ -334,6 +342,20 @@ class LocalChanges(Probing):
     async def test_a_write_to_a_file_never_synced_changes_nothing(self) -> None:
         self.event("x.tmp", IN_MODIFY)
         await self.assert_skipped()
+
+    async def test_a_folder_moved_away_through_a_parent_runs_the_check(self) -> None:
+        await self.assert_skipped()
+        # Renaming a parent tells the folder's own watches nothing
+        os.rename(self.local, self.root / "moved-away")
+        await self.check()
+        self.assertEqual(self.f.attention_code, "missing_local")
+
+    async def test_another_folder_in_its_place_runs_the_check(self) -> None:
+        await self.assert_skipped()
+        os.rename(self.local, self.root / "moved-away")
+        self.local.mkdir()
+        (self.local / "new.md").write_text("unseen")
+        self.assertTrue(await self.check())
 
     async def test_an_edit_runs_the_check(self) -> None:
         await self.assert_skipped()

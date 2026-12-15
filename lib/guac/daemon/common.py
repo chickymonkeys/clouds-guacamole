@@ -192,6 +192,7 @@ class Folder:
     watch_pending: int = 0
     watched_since: float = 0.0
     watch_retry_at: float = 0.0  # when to walk a folder watched only in part again
+    local_id: tuple[int, int] | None = None  # local's device and inode, as last watched
     # The cloud's change cursor, in memory only: after a restart the first check is full, as
     # inotify saw nothing while guacd was down. Taken for the next sync (empty value: it
     # couldn't be), carried by the running one, and kept once that one succeeded

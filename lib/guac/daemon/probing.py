@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .. import cloud_changes
 from .common import Cursor, Folder
 from .core import DaemonCore
+from .fsops import _watched_here
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -124,9 +125,14 @@ class ProbingMixin(DaemonCore):
         # It moves on, but keeps when it was first taken: what vouches for the local side
         # must be older than that
         f.cursor = Cursor(new, cursor.at) if new else None
+        if not new:
+            return False
+        if not await self._watched_here(f):
+            f.cursor = None  # the watches vouch for nothing there: the check runs in full
+            return False
         now = time.time()
         # Anything may have happened while it waited: an edit, a sync asked for, removal
-        if not new or self.folders.get(f.id) is not f or not self._may_skip(f, now):
+        if self.folders.get(f.id) is not f or not self._may_skip(f, now):
             return False
         f.next_due = now + self.cfg["sync_interval_min"] * 60
         # What the panel shows: checked, and found nothing to do. The full listing it measures
@@ -137,6 +143,16 @@ class ProbingMixin(DaemonCore):
         )
         self.mark()
         return True
+
+    async def _watched_here(self: "Daemon", f: Folder) -> bool:
+        """Whether its watches still vouch for f.local: a full check runs if not, or if
+        nobody can tell."""
+        if f.local_id is None:
+            return False
+        try:
+            return await self.fs(_watched_here, f.local, f.local_id, timeout=2)
+        except asyncio.TimeoutError:
+            return False
 
     async def _cloud(self, fn: Callable[..., Any], *args: Any) -> Any:
         """A call to the cloud on a thread of its own, two at a time. Not in fs_pool, whose
