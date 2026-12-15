@@ -15,7 +15,8 @@ sync lists it, and the feed read since that token counts only changes that may b
 Anything that left the folder between the token and the listing, the sync after listed gone.
 An item that came after the listing, and left before the next probe, reads as no change: what
 vouches for it is the daemon's, not this module's. If the sync saw it, it wrote it here, and
-that write forgets the cursor (probing, watching): bisync's own writes must stay watched.
+that write forgets the cursor (probing, watching): bisync's own writes must stay watched. One
+made here, that the sync uploads, marks the folder changed, and that drops the listing.
 And the listing is taken to be up to date, as bisync's own is: a folder made just before the
 token that files.list didn't show yet would be missed, and what is written into it after read
 as no change until the 6-hour full check. No such lag was seen (none in two live checks).
@@ -132,9 +133,15 @@ def start(ask: Ask) -> str:
     return token
 
 
-def since(ask: Ask, token: str, folder: FolderIds | None = None) -> str | None:
+def since(
+    ask: Ask,
+    token: str,
+    folder: FolderIds | None = None,
+    give_up: Callable[[], bool] | None = None,
+) -> str | None:
     """The token to keep if no change since token may be to folder (or is in the account,
-    without one), None if one may."""
+    without one), None if one may. give_up() is asked before each page after the first:
+    True, and the rest unread count as a change."""
     query = {
         "pageToken": token,
         "pageSize": "1000" if folder else "1",  # any change answers for the account
@@ -156,6 +163,8 @@ def since(ask: Ask, token: str, folder: FolderIds | None = None) -> str | None:
         if not isinstance(more, str) or not more:
             raise CloudError("unexpected answer")
         query["pageToken"] = more
+        if give_up is not None and give_up():
+            return None
     return None  # too many to read: as good as one in the folder
 
 

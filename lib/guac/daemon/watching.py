@@ -280,6 +280,10 @@ class WatchingMixin(DaemonCore):
             self._recent_changed(f"folder:{f.id}", 2)
 
     def _mark_folder_dirty(self: "Daemon", f: Folder, now: float) -> None:
+        if f.next_cursor:
+            # What the sync uploads now has IDs its listing doesn't know: if the cloud moved
+            # it out again before the next probe, only the account-wide rule would tell
+            f.next_cursor.ids = None
         if f.job_id:
             f.dirty_during_run = True
             return

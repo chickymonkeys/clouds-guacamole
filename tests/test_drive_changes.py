@@ -388,6 +388,13 @@ class Changes(unittest.TestCase):
             ],
         )
 
+    def test_a_feed_too_long_to_read_in_time_is_a_change(self) -> None:
+        elsewhere = change("e", parents=["e2"])
+        pages = [{"changes": [elsewhere], "nextPageToken": f"p{i}"} for i in range(9)]
+        ask = Ask(*pages, {"changes": [], "newStartPageToken": "200"})
+        self.assertIsNone(since(ask, "100", F, lambda: len(ask.urls) >= 2))
+        self.assertEqual(len(ask.urls), 2, "no page read once given up")
+
     def test_every_page_read_up_to_a_limit(self) -> None:
         elsewhere = change("e", parents=["e2"])
         pages = [{"changes": [elsewhere], "nextPageToken": f"p{i}"} for i in range(9)]

@@ -80,6 +80,7 @@ class Feed:
         self.gate: threading.Event | None = None  # a probe hangs until it is set
         self.taken = 0
         self.probed_with: list[object] = []  # the IDs each probe was given
+        self.give_up: Any = None  # what the last probe was given to stop reading pages
         # (give_up) -> what folder_ids answers, or raises
         self.listing: Any = lambda give_up: IDS
 
@@ -88,9 +89,10 @@ class Feed:
         self.taken += 1
         return f"c{self.taken}"
 
-    def probe(self, cursor: str, ids: object = None) -> str | None:
+    def probe(self, cursor: str, ids: object = None, give_up: Any = None) -> str | None:
         self.calls.append("probe")
         self.probed_with.append(ids)
+        self.give_up = give_up
         if self.gate is not None:
             self.gate.wait(10)
         if isinstance(self.answer, BaseException):
@@ -668,6 +670,52 @@ class DriveIds(Probing):
                 self.d.remotes["Cloud"]["type"] = "drive"
                 self.feed.answer = "same"
         self.assertIn("list", await self.changed_in_the_cloud(), "but a routine one")
+
+    async def test_a_probe_stops_reading_a_long_feed_in_time(self) -> None:
+        """Pages of changes one after another hold a probes' slot: the probe stops reading
+        well before it is given up on, and the check runs in full."""
+        await self.changed_in_the_cloud()
+        with patch.object(probing, "PROBE_READING", 0.05):
+            await self.assert_skipped()
+            give_up = self.feed.give_up
+            self.assertFalse(give_up())
+            await asyncio.sleep(0.06)
+            self.assertTrue(give_up())
+        self.assertLess(probing.PROBE_READING, probing.CLOUD_TIMEOUT)
+
+    async def test_an_item_added_here_after_the_listing_forgets_it(self) -> None:
+        """Moved in, made or renamed after the listing: the sync uploads it under an ID not
+        listed, and the cloud could move it out again before the next probe."""
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.passes()
+        self.assertTrue(self.f.job_id)
+        self.assertIs(self.f.next_cursor and self.f.next_cursor.ids, IDS)
+        (self.local / "report.md").write_text("moved in")
+        wd = self.ino.wds[str(self.local)]
+        self.ino.events.append(Event(wd, IN_MOVED_TO, 0, "report.md"))
+        self.d._on_inotify()
+        await self.d._finish_sync(self.f, {"success": True})
+        cursor = self.f.cursor
+        self.assertEqual(cursor and (cursor.value, cursor.ids), ("c2", None))
+
+    async def test_a_listing_of_no_use_is_not_asked_again_for_a_while(self) -> None:
+        def offline(give_up: Any) -> object:
+            raise cloud_changes.CloudError("network")
+
+        for listing, again in (
+            (lambda give_up: None, False),
+            (lists_until_given_up, False),
+            (offline, True),
+        ):
+            with self.subTest(again=again), patch.object(probing, "LIST_TIMEOUT", 0.2):
+                self.f.list_again_at = 0.0
+                self.feed.listing = listing
+                self.assertIn("list", await self.changed_in_the_cloud())
+                self.assertEqual("list" in await self.changed_in_the_cloud(), again)
+        self.f.list_again_at = time.time() - 1
+        self.feed.listing = lambda give_up: IDS
+        self.assertIn("list", await self.changed_in_the_cloud(), "tried again, later")
 
     async def test_an_edit_ends_the_listing_and_its_sync_starts(self) -> None:
         self.feed.listing = lists_until_given_up

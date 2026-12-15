@@ -214,6 +214,9 @@ class Folder:
     # "probe", "cursor" or "list" (its Drive items, probing.MAX_LISTINGS) while the cloud is
     # asked. Taking a cursor holds a sync slot: the sync follows at once
     asking_cloud: str = ""
+    # time.time() before which its Drive items aren't listed again: the last listing took
+    # too long or was of no use (probing._will_list)
+    list_again_at: float = 0.0
 
 
 @dataclass

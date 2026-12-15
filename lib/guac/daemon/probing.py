@@ -22,6 +22,9 @@ log = logging.getLogger("guac")
 # However quiet the probes, a folder is listed in full this often: no feed is trusted forever
 FULL_CHECK_MAX = 6 * 3600.0
 CLOUD_TIMEOUT = 10.0  # longer, and the check runs in full rather than wait
+# A probe reading a busy Drive's pages one after another stops after this, well within
+# CLOUD_TIMEOUT: the rest count as a change, and the probes' slot it holds is free again
+PROBE_READING = 5.0
 # Listing a Drive folder's items, a few seconds per thousand: longer, and its next probe goes
 # by the whole Drive. The largest kept so far, about 6000 items, took 16-18 s
 LIST_TIMEOUT = 60.0
@@ -157,12 +160,16 @@ class ProbingMixin(DaemonCore):
     def _will_list(self, f: Folder) -> bool:
         """Whether f's Drive items are listed after its cursor is taken, for its next probe
         to count their changes only, not any in the Drive. That takes seconds: only a routine
-        check waits for it, not local edits, a sync asked for, a first sync or a resync. Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this
-        time. A Dropbox cursor is for the folder already."""
+        check waits for it, not local edits, a sync asked for, a first sync or a resync.
+        Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this time.
+        Nor a folder whose last listing took too long or was of no use, for FULL_CHECK_MAX:
+        each try would cost its sync a wait, and Drive calls, for nothing. A Dropbox cursor
+        is for the folder already."""
         return (
             self.remotes.get(f.remote, {}).get("type") == "drive"
             and f.initialized
             and not (f.dirty_since or f.asked_for or f.resync_reason or f.force_next)
+            and f.list_again_at <= time.time()
             and sum(g.asking_cloud == "list" for g in self.folders.values())
             < MAX_LISTINGS
         )
@@ -199,14 +206,22 @@ class ProbingMixin(DaemonCore):
                 if unwanted():
                     return None
             ids = listing.result()
+            if ids is None:  # a shortcut, a name not unique: not for hours, either
+                f.list_again_at = time.time() + FULL_CHECK_MAX
         except Exception as e:  # noqa: BLE001 - whatever it was, the sync runs
             if not unwanted():
+                too_long = isinstance(e, asyncio.TimeoutError) or (
+                    time.monotonic() > deadline
+                )
                 log.info(
                     "sync %s: could not list its items in Drive (%s); its next check "
-                    "runs if anything in the Drive changed",
+                    "runs if anything in the Drive changed%s",
                     f.id,
                     _reason(e, LIST_TIMEOUT),
+                    ", and it isn't listed again for 6 h" if too_long else "",
                 )
+                if too_long:
+                    f.list_again_at = time.time() + FULL_CHECK_MAX
             return None
         finally:
             listing.cancel()  # nothing, once it is done
@@ -223,8 +238,14 @@ class ProbingMixin(DaemonCore):
         cursor = f.cursor
         if cursor is None or not await self._inotify_sees_all(f):
             return False
+        started = time.monotonic()
         try:
-            new = await self._cloud(acct.probe, cursor.value, cursor.ids)
+            new = await self._cloud(
+                acct.probe,
+                cursor.value,
+                cursor.ids,
+                lambda: time.monotonic() - started > PROBE_READING,
+            )
         except Exception as e:  # noqa: BLE001 - whatever it was, the check runs in full
             log.info(
                 "sync %s: the cloud could not say what changed (%s); checking in full",

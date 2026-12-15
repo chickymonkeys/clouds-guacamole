@@ -82,7 +82,10 @@ class Account:
         return f"{ident}:{cursor}"
 
     def probe(
-        self, cursor: str, folder: drive_changes.FolderIds | None = None
+        self,
+        cursor: str,
+        folder: drive_changes.FolderIds | None = None,
+        give_up: Callable[[], bool] | None = None,
     ) -> str | None:
         """The cursor to keep if nothing changed since cursor, None if something did: on
         Drive, given the folder's IDs as listed after cursor was taken, in that folder only.
@@ -95,7 +98,7 @@ class Account:
         if kind == "dropbox":
             new = _dropbox_since(ask, value)
         else:
-            new = drive_changes.since(ask, value, folder)
+            new = drive_changes.since(ask, value, folder, give_up)
         return None if new is None else f"{ident}:{new}"
 
     def folder_ids(
