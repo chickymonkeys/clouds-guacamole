@@ -8,7 +8,9 @@ sync lists it, and the feed read since that token counts only changes that may b
 - an item listed (fileId in it), whatever happened to it: edited, moved out, binned, gone;
 - an item now in a folder listed: anything new under the folder is that, through its topmost
   new folder;
-- a folder of its path renamed, moved or binned: the path now names another folder.
+- a folder of its path renamed, moved or binned: the path now names another folder;
+- an item, new or renamed, named like a folder of the path (the folder itself included) and
+  beside it, whatever its kind: rclone takes the first of that name Drive answers with.
 
 Anything that left the folder between the token and the listing, the sync after listed gone.
 """
@@ -45,6 +47,9 @@ class FolderIds:
     inside: frozenset[str]  # the folder itself and every item under it
     # The folders its path goes through, but My Drive itself: ID -> name and parents
     above: dict[str, tuple[str, frozenset[str]]]
+    # Where each folder of the path is, and by what name, the folder itself and its place in
+    # My Drive included: (parent ID, name casefolded, as Drive's name = ignores case)
+    names: frozenset[tuple[str, str]]
 
 
 def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None:
@@ -56,6 +61,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     lists those, or too many items. give_up() is asked before each page: True ends it with
     CloudError."""
     above: dict[str, tuple[str, frozenset[str]]] = {}
+    names: set[tuple[str, str]] = set()
     parent = "root"
     for name in path.split("/") if path else []:
         found = [
@@ -68,10 +74,13 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             )
             if item.get("name") == name
         ]
-        if len(found) != 1 or not _plain(found[0], _FOLDER):
+        # One folder of that name, and where it is: else rclone may find another
+        parents = _ids(found[0].get("parents")) if len(found) == 1 else None
+        if not (parents and _plain(found[0], _FOLDER)):
             return None
         parent = found[0]["id"]
-        above[parent] = (name, frozenset(found[0].get("parents") or ()))
+        above[parent] = (name, frozenset(parents))
+        names.update((p, name.casefold()) for p in parents)
     if not above:
         return None  # My Drive itself: every change in it is under it
     del above[parent]  # the folder itself is inside
@@ -97,7 +106,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
                 todo.append(item["id"])
         if len(inside) > MAX_IDS:
             return None
-    return FolderIds(frozenset(inside), above)
+    return FolderIds(frozenset(inside), above, frozenset(names))
 
 
 def since(ask: Ask, token: str, folder: FolderIds) -> str | None:
@@ -142,8 +151,11 @@ def _touches(change: Any, folder: FolderIds) -> bool:
         return True
     # No parents (Drive leaves the key out, never sends []): shared with this account and
     # not in its Drive, or My Drive itself. Under no kept folder either way
-    parents = file.get("parents", [])
-    if not (isinstance(parents, list) and all(isinstance(p, str) for p in parents)):
+    parents, name = _ids(file.get("parents", [])), file.get("name")
+    if parents is None or not isinstance(name, str):
+        return True
+    # Named like a folder of the path, beside it: rclone may find this one now
+    if any((p, name.casefold()) in folder.names for p in parents):
         return True
     return not folder.inside.isdisjoint(parents)
 
@@ -152,12 +164,15 @@ def _as_listed(file: Any) -> tuple[str, frozenset[str]] | None:
     """A folder of the path, as listed: name and parents, out of the bin."""
     if not isinstance(file, dict) or file.get("trashed") is not False:
         return None
-    name, parents = file.get("name"), file.get("parents")
-    if not (isinstance(name, str) and isinstance(parents, list)):
-        return None
-    if not all(isinstance(p, str) for p in parents):
-        return None
-    return name, frozenset(parents)
+    name, parents = file.get("name"), _ids(file.get("parents"))
+    return (name, frozenset(parents)) if isinstance(name, str) and parents else None
+
+
+def _ids(parents: Any) -> list[str] | None:
+    """parents as Drive gives them, if a list of IDs."""
+    if isinstance(parents, list) and all(isinstance(p, str) for p in parents):
+        return parents
+    return None
 
 
 def _plain(item: dict[str, Any], mime: str | None = None) -> bool:

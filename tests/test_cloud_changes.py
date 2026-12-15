@@ -377,11 +377,11 @@ class DriveFolder(Base):
             "changeType": "file",
             "fileId": "e",
             "removed": False,
-            "file": {"parents": ["e2"]},
+            "file": {"name": "e", "parents": ["e2"]},
         }
         cloud = self.answers(
             {"startPageToken": "100"},
-            {"files": [{"id": "f", "name": "F", **folder}]},
+            {"files": [{"id": "f", "name": "F", "parents": ["root-id"], **folder}]},
             {"files": [{"id": "x", "mimeType": "text/plain"}]},
             {"changes": [elsewhere], "newStartPageToken": "101"},
             {"changes": [{**elsewhere, "fileId": "x"}], "newStartPageToken": "102"},

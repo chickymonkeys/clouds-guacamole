@@ -21,7 +21,8 @@ from guac.drive_folders import FolderIds, listed, since
 FOLDER, SHORTCUT = drive_folders._FOLDER, drive_folders._SHORTCUT
 # The folders of the path, as listed: f is in Mine/top, My Drive's ID being "root-id"
 ABOVE = {"top": ("top", frozenset({"mine"})), "mine": ("Mine", frozenset({"root-id"}))}
-F = FolderIds(frozenset({"f", "x", "sub"}), ABOVE)
+NAMES = frozenset({("root-id", "mine"), ("mine", "top"), ("top", "f")})
+F = FolderIds(frozenset({"f", "x", "sub"}), ABOVE, NAMES)
 
 
 class Ask:
@@ -45,10 +46,13 @@ class Ask:
 
 
 def item(fid: str, mime: str = "text/plain", **more: object) -> dict[str, object]:
-    return {"id": fid, "name": fid, "mimeType": mime, **more}
+    """An item as files.list gives it, in My Drive unless said otherwise."""
+    return {"id": fid, "name": fid, "mimeType": mime, "parents": ["root-id"], **more}
 
 
 def change(fid: str, **file: object) -> dict[str, object]:
+    """A change to fid as the feed gives it: named fid unless said otherwise."""
+    file = {"name": fid, **file}
     return {"changeType": "file", "fileId": fid, "removed": False, "file": file}
 
 
@@ -67,8 +71,8 @@ class Listing(unittest.TestCase):
 
     def test_the_path_walked_down_then_everything_under_it(self) -> None:
         ask = Ask(
-            {"files": [item("w", FOLDER, parents=["root-id"]), item("W", FOLDER)]},
-            {"files": [item("f", FOLDER, name="It's", parents=["w"])]},
+            {"files": [item("w", FOLDER), item("W", FOLDER)]},
+            {"files": [item("f", FOLDER, name="It's", parents=["w", "w2"])]},
             {"files": [item("x"), item("sub", FOLDER)], "nextPageToken": "p2"},
             {"files": [item("y")]},
             {"files": [item("z")]},
@@ -79,6 +83,8 @@ class Listing(unittest.TestCase):
             FolderIds(
                 frozenset({"f", "x", "sub", "y", "z"}),
                 {"w": ("w", frozenset({"root-id"}))},
+                # Every place of every folder of the path, by name in any case
+                frozenset({("root-id", "w"), ("w", "it's"), ("w2", "it's")}),
             ),
         )
         q = [ask.query(i)["q"] for i in range(5)]
@@ -154,6 +160,11 @@ class Listing(unittest.TestCase):
                 "a resource key on the path",
                 "F",
                 ({"files": [item("F", FOLDER, resourceKey="k")]},),
+            ),
+            (
+                "no parents said on the path",
+                "F",
+                ({"files": [item("F", FOLDER, parents=None)]},),
             ),
             ("a shortcut inside", "f", (top, {"files": [item("s", SHORTCUT)]})),
             (
@@ -269,7 +280,7 @@ class Changes(unittest.TestCase):
             ),
             ("binned", change("top", **{**top_file, "trashed": True})),
             ("binned unsaid", change("top", name="top", parents=["mine"])),
-            ("no name said", change("top", parents=["mine"], trashed=False)),
+            ("no name said", change("top", name=None, parents=["mine"], trashed=False)),
             ("no parents said", change("top", name="top", trashed=False)),
             ("removed", {"changeType": "file", "fileId": "top", "removed": True}),
             ("no file", {"changeType": "file", "fileId": "top", "removed": False}),
@@ -295,6 +306,35 @@ class Changes(unittest.TestCase):
             with self.subTest(why=why):
                 self.assertIsNone(self.since(change("e", parents=["e2"]), c))
 
+    def test_a_folder_of_the_path_named_again_beside_it(self) -> None:
+        """rclone takes the first item of a path's name Drive answers with: another one
+        beside any folder of the path, made or renamed so, may be the one it syncs now."""
+        for why, c in (
+            ("a second f in top", change("dup", parents=["top"], name="f")),
+            (
+                "a second Mine in My Drive",
+                change("dup", parents=["root-id"], name="Mine"),
+            ),
+            ("in another case", change("dup", parents=["mine"], name="TOP")),
+            (
+                "a shortcut so named",
+                change("s", parents=["top"], name="f", mimeType=SHORTCUT),
+            ),
+            ("renamed so", change("e", parents=["top"], name="f")),
+            (
+                "one of its parents there",
+                change("dup", parents=["e2", "top"], name="f"),
+            ),
+        ):
+            with self.subTest(why=why):
+                self.assertIsNone(self.since(change("e", parents=["e2"]), c))
+        for why, c in (
+            ("another name beside it", change("other", parents=["top"], name="g")),
+            ("that name elsewhere", change("dup", parents=["e2"], name="f")),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self.since(c), "101")
+
     def test_every_page_read_up_to_a_limit(self) -> None:
         elsewhere = change("e", parents=["e2"])
         pages = [{"changes": [elsewhere], "nextPageToken": f"p{i}"} for i in range(9)]
@@ -309,6 +349,35 @@ class Changes(unittest.TestCase):
         for answer in ({"changes": []}, {"changes": [], "nextPageToken": 3}, {"x": 1}):
             with self.subTest(answer=answer), self.assertRaises(CloudError):
                 since(Ask(answer), "100", F)
+
+
+class Duplicates(unittest.TestCase):
+    """The review's case (test_review.py): kept path "Notes", alone in My Drive when listed,
+    then another device makes its own "Notes" beside it and writes a note into it."""
+
+    def setUp(self) -> None:
+        ask = Ask(
+            {"files": [item("notes", FOLDER, name="Notes")]}, {"files": [item("a")]}
+        )
+        ids = listed(ask, "Notes", never)
+        assert ids is not None
+        self.ids = ids
+
+    def since(self, *changes: object) -> str | None:
+        ask = Ask({"changes": list(changes), "newStartPageToken": "t2"})
+        return since(ask, "t1", self.ids)
+
+    def test_second_folder_of_the_same_name_beside_it(self) -> None:
+        dup = change("dup", name="Notes", parents=["root-id"], trashed=False)
+        self.assertIsNone(self.since(dup), "a second 'Notes' beside the kept one")
+
+    def test_file_written_into_that_second_folder(self) -> None:
+        # The note alone can't be told from any other: the second Notes was made after
+        # the token (or the walk would have found two and listed nothing), so it is in
+        # the feed with it
+        dup = change("dup", name="Notes", parents=["root-id"], trashed=False)
+        note = change("n1", name="n.md", parents=["dup"], trashed=False)
+        self.assertIsNone(self.since(dup, note), "a note in the other 'Notes'")
 
 
 if __name__ == "__main__":
