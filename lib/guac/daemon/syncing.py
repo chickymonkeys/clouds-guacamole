@@ -443,7 +443,8 @@ class SyncingMixin(DaemonCore):
             f.expected_checks = checks or f.expected_checks
             f.error = f.error_kind = f.attention = f.attention_code = ""
             f.backoff = 0
-            f.next_due = now if rerun else now + self.cfg["sync_interval_min"] * 60
+            # Asked for while it ran: due at once, as any sync asked for (0)
+            f.next_due = 0 if rerun else now + self.cfg["sync_interval_min"] * 60
             if f.dirty_during_run:
                 f.dirty_since = now
                 f.last_event = now + FOLLOWUP_DEBOUNCE - DEBOUNCE

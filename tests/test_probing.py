@@ -604,6 +604,12 @@ class DriveIds(Probing):
         async def asked_for() -> None:
             await self.d.cmd_sync_now({"id": "a"})
 
+        async def asked_for_while_it_ran() -> None:
+            self.d._mark_folder_dirty(self.f, time.time() - 60)
+            await self.passes()
+            await self.d.cmd_sync_now({"id": "a"})
+            await self.d._finish_sync(self.f, {"success": True})
+
         async def resync() -> None:
             self.f.resync_reason = "manual"
 
@@ -612,7 +618,7 @@ class DriveIds(Probing):
             self.f.next_due = time.time() - 1
             self.feed.answer = "changed"
 
-        for why in (edited, asked_for, resync, on_dropbox):
+        for why in (edited, asked_for, asked_for_while_it_ran, resync, on_dropbox):
             with self.subTest(why=why.__name__):
                 start = len(self.feed.calls)
                 await why()
