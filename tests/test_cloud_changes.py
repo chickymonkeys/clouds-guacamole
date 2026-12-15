@@ -409,6 +409,15 @@ class DriveFolder(Base):
             self.assertEqual(req.get_method(), "GET")
             self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
 
+    def test_a_dropbox_token_never_goes_to_drive(self) -> None:
+        """The second review's case (test_token_host.py): the remote was a Drive when the
+        daemon last read its remotes, and rclone.conf now says Dropbox."""
+        acct = self.write("dropbox")
+        cloud = self.answers({"files": []})
+        with self.assertRaises(CloudError):
+            acct.folder_ids("Notes", lambda: False)
+        self.assertEqual(cloud.requests, [])
+
 
 class Tokens(Base):
     def test_its_own_token_refreshed_in_memory_once_per_lifetime(self) -> None:
