@@ -675,6 +675,28 @@ class DriveIds(Probing):
             self.d._may_skip(self.f, time.time()), "its next check is full"
         )
 
+    async def test_an_edit_waits_for_no_page_under_way(self) -> None:
+        """The second review's case (test_daemon2.py): a page that takes long (a slow
+        socket, DNS) holds up no sync of an edit."""
+
+        def listing(give_up: Any) -> object:
+            while not give_up():
+                time.sleep(3)  # one page
+            raise cloud_changes.CloudError("given up")
+
+        self.feed.listing = listing
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        await self.listed()
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        started = time.monotonic()
+        with self.assertNoLogs("guac", "INFO"):
+            await asyncio.gather(*self.d._tasks)
+        self.assertLess(time.monotonic() - started, 1)
+        await self.passes()
+        self.assertEqual(self.feed.calls[-1], "bisync a")
+
     async def test_a_write_while_it_lists_ends_it_and_its_sync_starts(self) -> None:
         """A file written and still open: no close, so not dirty, but the cursor goes."""
 

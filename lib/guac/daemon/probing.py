@@ -25,6 +25,9 @@ CLOUD_TIMEOUT = 10.0  # longer, and the check runs in full rather than wait
 # Listing a Drive folder's items, a few seconds per thousand: longer, and its next probe goes
 # by the whole Drive. The largest kept so far, about 6000 items, took 16-18 s
 LIST_TIMEOUT = 60.0
+# How often a listing under way is asked whether it is still wanted: the page it waits for
+# may take long, and the sync it holds up need not wait for it
+LIST_POLL = 0.25
 # Listings under way at once. They hold no sync slot (a sync of local edits never waits for
 # one, the folder's own or another's), nor a probe's
 MAX_LISTINGS = 2
@@ -175,7 +178,7 @@ class ProbingMixin(DaemonCore):
         started = time.monotonic()
         deadline = started + LIST_TIMEOUT
 
-        def given_up() -> bool:
+        def unwanted() -> bool:
             return bool(
                 f.dirty_since
                 or f.next_cursor is not cursor
@@ -184,19 +187,26 @@ class ProbingMixin(DaemonCore):
             )
 
         def give_up() -> bool:  # asked from the listing's thread, between pages
-            return given_up() or time.monotonic() > deadline
+            return unwanted() or time.monotonic() > deadline
 
-        try:
-            # Not in the probes' two slots either: none waits its turn behind it
-            ids = await self._cloud(
+        # Not in the probes' two slots either: none waits its turn behind it
+        listing = asyncio.ensure_future(
+            self._cloud(
                 acct.folder_ids,
                 f.path,
                 give_up,
                 timeout=LIST_TIMEOUT,
                 slots=nullcontext(),
             )
+        )
+        try:
+            # Not waited for once unwanted: its thread ends at the next page
+            while not (await asyncio.wait({listing}, timeout=LIST_POLL))[0]:
+                if unwanted():
+                    return None
+            ids = listing.result()
         except Exception as e:  # noqa: BLE001 - whatever it was, the sync runs
-            if not given_up():
+            if not unwanted():
                 log.info(
                     "sync %s: could not list its items in Drive (%s); its next check "
                     "runs if anything in the Drive changed",
@@ -204,6 +214,8 @@ class ProbingMixin(DaemonCore):
                     _reason(e, LIST_TIMEOUT),
                 )
             return None
+        finally:
+            listing.cancel()  # nothing, once it is done
         log.debug(
             "sync %s: Drive items listed in %.1f s: %s",
             f.id,
