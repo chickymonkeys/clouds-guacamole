@@ -166,11 +166,6 @@ def _relative(path: str, top: str) -> str:
     return os.path.relpath(path, top)
 
 
-def _write_filters(path: Path, text: str) -> None:
-    """Write a filter file in place of the old one, only when its rules changed."""
-    _write_bytes(path, text.encode("utf-8"))
-
-
 def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
     """Write the filters file rclone syncs folder fid with, and return it.
 
@@ -180,38 +175,26 @@ def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
     read yet), rclone would read other rules from them, so they're copied unchanged.
 
     bisync stores the md5 of its filters file at a resync and refuses any other file until the
-    next one. That md5 is carried over when it still holds for what is written: the previous
-    version's md5 of source, if it is of these very bytes, or the compiled file's own, for the
-    same rules compiled anew. Anything else is left for bisync to refuse, unless guacd plans
-    the resync itself. The md5 goes first: a crash before the file is written costs nothing."""
+    next one. Its md5 is carried over the first time from the previous version's md5 of source,
+    if that is of these very bytes, and for the same rules compiled anew. Anything else bisync
+    refuses unless guacd plans the resync. The md5 goes first: a crash before the file is
+    written costs nothing."""
     data = source.read_bytes()
-    lf = data.replace(b"\r\n", b"\n")
-    exact = b"\r" not in lf and lf == rules.encode()
+    # rules never hold a CR (read with universal newlines, or cleaned patterns): a lone CR
+    # left after CRLF can't match
+    exact = data.replace(b"\r\n", b"\n") == rules.encode()
     out = compiled_filters.compile_rules(rules).encode() if exact else data
     path = paths.rclone_filters_file(fid)
-    if _stored_later(source, path):
+    md5 = _md5_file(path)
+    if not md5.exists():
+        # The first sync since the update: bisync's md5 is the previous version's, of source
         if _stored_md5(source) == _md5(data):
-            # Rewritten even if equal: from now on the md5 stored last is this one
-            config.write_bytes_atomic(_md5_file(path), _md5(out).encode())
-        else:
-            # The previous version resynced other bytes since: this md5 is out of date
-            _md5_file(path).unlink(missing_ok=True)
+            _write_if_changed(md5, _md5(out).encode())
     elif exact and _compiled_rules(path) == filters.digest(rules):
-        _write_bytes(_md5_file(path), _md5(out).encode())
-    _write_bytes(path, out)
+        # The same rules compiled anew
+        _write_if_changed(md5, _md5(out).encode())
+    _write_if_changed(path, out)
     return path
-
-
-def _stored_later(a: Path, b: Path) -> bool:
-    """Whether bisync stored a's md5 after b's, or only a's."""
-    try:
-        stored = _md5_file(a).stat().st_mtime_ns
-    except OSError:
-        return False
-    try:
-        return stored > _md5_file(b).stat().st_mtime_ns
-    except OSError:
-        return True
 
 
 def _compiled_rules(path: Path) -> str:
@@ -236,7 +219,7 @@ def _md5(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
 
 
-def _write_bytes(path: Path, data: bytes) -> None:
+def _write_if_changed(path: Path, data: bytes) -> None:
     """Write a file in place of the old one, only when it changed."""
     try:
         if path.read_bytes() == data:

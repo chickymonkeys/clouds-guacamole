@@ -173,10 +173,10 @@ class HandedToRclone(MockedJobs):
         self.assertIsNone(logged.records[0].exc_info)
         self.assertIn(str(paths.filters_file()), logged.output[0])
 
-    async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
+    async def test_the_old_version_resyncing_in_between_costs_one_repair(self) -> None:
         await self.start()
         as_bisync_stored(self.compiled)
-        older(md5_file(self.compiled))
+        stored = self.md5_of_compiled()
         # The previous version ran meanwhile: an edit, and its resync with filters.txt itself
         text = config.DEFAULT_FILTERS + "- *.log\n"
         config.write_text_atomic(paths.filters_file(), text)
@@ -186,9 +186,7 @@ class HandedToRclone(MockedJobs):
         params = await self.start()
         self.assertNotIn("resync", params)
         self.assertIn("*.log}", self.compiled.read_text())
-        self.assertEqual(
-            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
-        )
+        self.assertEqual(self.md5_of_compiled(), stored, "bisync refuses: a repair")
 
     async def test_a_crash_between_the_two_writes_needs_no_resync(self) -> None:
         text = compile_rules(self.d._global_filters)
@@ -210,30 +208,6 @@ class HandedToRclone(MockedJobs):
                 self.assertEqual(
                     self.md5_of_compiled(), hashlib.md5(text.encode()).hexdigest()
                 )
-
-    async def test_other_rules_the_old_version_resynced_retire_the_compiled_md5(
-        self,
-    ) -> None:
-        as_bisync_stored(paths.filters_file())
-        await self.start()
-        older(md5_file(self.compiled))
-        # The previous version ran meanwhile and resynced other rules; then they were undone
-        original = paths.filters_file().read_bytes()
-        paths.filters_file().write_bytes(original + b"- *.log\n")
-        as_bisync_stored(paths.filters_file())
-        paths.filters_file().write_bytes(original)
-        await self.start()
-        self.assertFalse(md5_file(self.compiled).exists(), "bisync refuses: a repair")
-
-    async def test_an_older_md5_of_filters_txt_cant_outvote_a_newer_one(self) -> None:
-        # From before the update, while a resync since stored other rules' md5 and failed
-        as_bisync_stored(paths.filters_file())
-        older(md5_file(paths.filters_file()))
-        config.write_text_atomic(self.compiled, compile_rules("- *.new\n"))
-        as_bisync_stored(self.compiled)
-        stored = self.md5_of_compiled()
-        await self.start()
-        self.assertEqual(self.md5_of_compiled(), stored, "bisync refuses: a repair")
 
 
 @unittest.skipUnless(shutil.which("rclone"), "real-job coverage needs rclone")
@@ -323,16 +297,40 @@ class RealBisyncHandover(RecoverySandbox):
         self.assertIn(str(paths.filters_file()), shown)
         self.assertNotIn(str(self.compiled), shown)
 
-    async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
-        older(md5_file(self.compiled))
+    async def test_the_old_version_resyncing_in_between_costs_one_repair(self) -> None:
         text = paths.filters_file().read_text() + "- *.log\n"
         config.write_text_atomic(paths.filters_file(), text)
         as_bisync_stored(paths.filters_file())
         self.d._read_global_filters()
         self.f.filters_md5 = self.d._global_md5
         await self.sync()
+        self.assertEqual(self.f.resync_reason, "recover", "refused: a repair")
+        await self.sync()
+        self.assertTrue(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
+        await self.sync()
         self.assertFalse(self.f.run_resync)
         self.assertEqual(self.state()["state"], "synced")
+
+    async def test_a_future_dated_md5_from_the_previous_version_settles(self) -> None:
+        # Left by the previous version while the clock was ahead, then corrected
+        self.compiled.unlink()
+        md5_file(self.compiled).unlink()
+        as_bisync_stored(paths.filters_file())
+        ahead = time.time() + 3600
+        os.utime(md5_file(paths.filters_file()), (ahead, ahead))
+        await self.sync()
+        self.assertFalse(self.f.run_resync)
+        text = paths.filters_file().read_text() + "- *.log\n"
+        config.write_text_atomic(paths.filters_file(), text)
+        self.d._global_filters_changed()
+        await self.sync()
+        self.assertTrue(self.f.run_resync)
+        for _ in range(2):
+            (self.local / "n.md").write_text(f"{time.time()}\n")
+            await self.sync()
+            self.assertFalse(self.f.run_resync)
+            self.assertEqual(self.state()["state"], "synced")
 
     async def edit_then_undo_before_guacd_reads_it(self, tmp: int, md: int) -> None:
         """The previous version's md5 of filters.txt is still there; an edit is resynced, then

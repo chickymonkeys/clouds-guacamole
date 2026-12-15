@@ -19,7 +19,12 @@ from .common import (
     clean_remote_path,
 )
 from .core import DaemonCore
-from .fsops import _dir_nonempty, _list_dirs, _session_name_length, _write_filters
+from .fsops import (
+    _dir_nonempty,
+    _list_dirs,
+    _session_name_length,
+    _write_if_changed,
+)
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -390,7 +395,9 @@ class BrowsingMixin(DaemonCore):
         if not args.get("id"):
             text = filters.with_excludes(self._global_filters, patterns)
             if text != self._global_filters:
-                await self.fs(_write_filters, paths.filters_file(), text, timeout=5)
+                await self.fs(
+                    _write_if_changed, paths.filters_file(), text.encode(), timeout=5
+                )
             self._filters_sig = self._filters_signature()
             self._global_filters_changed()
             self.wake()

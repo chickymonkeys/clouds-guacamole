@@ -25,7 +25,7 @@ from .common import (
     _stats_speed,
 )
 from .core import DaemonCore
-from .fsops import _ensure_link, _rclone_filters, _write_filters
+from .fsops import _ensure_link, _rclone_filters, _write_if_changed
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -257,7 +257,9 @@ class SyncingMixin(DaemonCore):
         link = await self.fs(_ensure_link, f.id, f.local, timeout=5)
         filters_path, filters_text = self._filters_of(f)
         if f.excludes:
-            await self.fs(_write_filters, filters_path, filters_text, timeout=5)
+            await self.fs(
+                _write_if_changed, filters_path, filters_text.encode(), timeout=5
+            )
         f.run_filters_md5 = filters.digest(filters_text)
         rclone_filters = await self.fs(
             _rclone_filters, f.id, filters_text, filters_path, timeout=5
