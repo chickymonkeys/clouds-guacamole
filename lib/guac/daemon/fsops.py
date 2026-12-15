@@ -185,27 +185,41 @@ def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
     them, so it gets the file itself.
 
     bisync stores the md5 of its filters file at a resync and refuses any other file until the
-    next one. When the file it last accepted holds the same user rules (the first time, that is
-    the source file rclone used to read itself), the compiled copy selects the same paths, so
-    its md5 is stored too: no resync. Other rules keep the old md5, so bisync still refuses
-    them without the resync guacd plans for them."""
+    next one. When the file whose md5 it stored last holds the same rules (the first time, that
+    is the source), the compiled copy selects the same paths, so its md5 is stored too: no
+    resync. Other rules keep the old md5, so bisync still refuses them without the resync guacd
+    plans for them. The md5 goes first: a crash before the file is written costs nothing."""
     lf = source.read_bytes().replace(b"\r\n", b"\n")
     if b"\r" in lf or lf != rules.encode():
         return source
     path = paths.rclone_filters_file(fid)
     text = compiled_filters.compile_rules(rules)
-    last = path if path.exists() else source
-    try:
-        stored = _md5_file(last).read_text()
-        accepted = stored == hashlib.md5(last.read_bytes()).hexdigest()
-        # Its rules as guacd reads them, newlines translated; bisync's md5 is of the bytes
-        held = last.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        accepted, held = False, ""
-    _write_filters(path, text)
-    if accepted and compiled_filters.rules_digest(held) == filters.digest(rules):
+    if _rules_last_stored(path, source) == filters.digest(rules):
         _write_filters(_md5_file(path), filters.digest(text))
+    _write_filters(path, text)
     return path
+
+
+def _rules_last_stored(*files: Path) -> str:
+    """The rules digest of the file bisync stored an md5 for last, if that md5 is still its own.
+
+    Only the latest counts: an older md5 of filters.txt can't vouch for rules a later resync
+    replaced, even if they're back."""
+    stored = []
+    for i, p in enumerate(files):
+        try:
+            when = _md5_file(p).stat().st_mtime_ns
+            stored.append((when, -i, _md5_file(p).read_text(), p.read_bytes()))
+        except OSError:
+            continue
+    if not stored:
+        return ""
+    _, _, md5, data = max(stored)
+    if md5 != hashlib.md5(data).hexdigest():
+        return ""
+    # As guacd reads a file: CRLF line ends are the same rules
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    return compiled_filters.rules_digest(text)
 
 
 def _md5_file(filters_file: Path) -> Path:

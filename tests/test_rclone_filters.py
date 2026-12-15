@@ -6,6 +6,7 @@ python3 tests/test_rclone_filters.py
 
 import asyncio
 import hashlib
+import os
 import shutil
 import sys
 import time
@@ -29,6 +30,12 @@ def md5_file(path: Path) -> Path:
 def as_bisync_stored(path: Path) -> None:
     """The md5 bisync writes next to its filters file at a resync: hex digits, no newline."""
     md5_file(path).write_text(hashlib.md5(path.read_bytes()).hexdigest())
+
+
+def older(path: Path) -> None:
+    """As if written an hour ago."""
+    then = time.time() - 3600
+    os.utime(path, (then, then))
 
 
 def break_filters_txt(how: str) -> None:
@@ -153,6 +160,54 @@ class HandedToRclone(MockedJobs):
                 self.assertEqual(params["filtersFile"], str(paths.filters_file()))
                 self.assertEqual(paths.filters_file().read_bytes(), data)
 
+    async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
+        await self.start()
+        as_bisync_stored(self.compiled)
+        older(md5_file(self.compiled))
+        # The previous version ran meanwhile: an edit, and its resync with filters.txt itself
+        text = config.DEFAULT_FILTERS + "- *.log\n"
+        config.write_text_atomic(paths.filters_file(), text)
+        as_bisync_stored(paths.filters_file())
+        self.d._read_global_filters()
+        self.f.filters_md5 = self.d._global_md5
+        params = await self.start()
+        self.assertNotIn("resync", params)
+        self.assertIn("*.log}", self.compiled.read_text())
+        self.assertEqual(
+            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
+        )
+
+    async def test_a_crash_between_the_two_writes_needs_no_resync(self) -> None:
+        text = compile_rules(self.d._global_filters)
+        as_bisync_stored(paths.filters_file())
+        for crashed in ("before the md5", "before the file"):
+            with self.subTest(crashed):
+                self.compiled.unlink(missing_ok=True)
+                md5_file(self.compiled).unlink(missing_ok=True)
+                if crashed == "before the md5":
+                    config.write_text_atomic(self.compiled, text)
+                else:
+                    md5_file(self.compiled).parent.mkdir(parents=True, exist_ok=True)
+                    md5_file(self.compiled).write_text(
+                        hashlib.md5(text.encode()).hexdigest()
+                    )
+                params = await self.start()
+                self.assertNotIn("resync", params)
+                self.assertEqual(self.compiled.read_text(), text)
+                self.assertEqual(
+                    self.md5_of_compiled(), hashlib.md5(text.encode()).hexdigest()
+                )
+
+    async def test_an_older_md5_of_filters_txt_cant_outvote_a_newer_one(self) -> None:
+        # From before the update, while a resync since stored other rules' md5 and failed
+        as_bisync_stored(paths.filters_file())
+        older(md5_file(paths.filters_file()))
+        config.write_text_atomic(self.compiled, compile_rules("- *.new\n"))
+        as_bisync_stored(self.compiled)
+        stored = self.md5_of_compiled()
+        await self.start()
+        self.assertEqual(self.md5_of_compiled(), stored, "bisync refuses: a repair")
+
 
 @unittest.skipUnless(shutil.which("rclone"), "real-job coverage needs rclone")
 class RealBisyncHandover(RecoverySandbox):
@@ -240,6 +295,17 @@ class RealBisyncHandover(RecoverySandbox):
         self.assertIn('"-oops"', shown)
         self.assertIn(str(paths.filters_file()), shown)
         self.assertNotIn(str(self.compiled), shown)
+
+    async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
+        older(md5_file(self.compiled))
+        text = paths.filters_file().read_text() + "- *.log\n"
+        config.write_text_atomic(paths.filters_file(), text)
+        as_bisync_stored(paths.filters_file())
+        self.d._read_global_filters()
+        self.f.filters_md5 = self.d._global_md5
+        await self.sync()
+        self.assertFalse(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
 
 
 if __name__ == "__main__":
