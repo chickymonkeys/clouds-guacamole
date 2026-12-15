@@ -37,9 +37,8 @@ _DRIVE = "https://www.googleapis.com/drive/v3/changes"
 _DROPBOX = "https://api.dropboxapi.com/2/files/list_folder/"
 _DROPBOX_ACCOUNT = "https://api.dropboxapi.com/2/users/get_current_account"
 _GET: Any = object()  # a call with no body
-Ask = Callable[
-    ..., dict[str, Any]
-]  # (url, body=_GET): the cloud's answer, with a token
+# (url, body=_GET) -> the cloud's answer, asked with the access token
+Ask = Callable[..., dict[str, Any]]
 # Every change the account can see, wherever it is: a shortcut's target may be elsewhere
 _DRIVE_SCOPE = {
     "includeItemsFromAllDrives": "true",
@@ -184,10 +183,8 @@ class Account:
         if sig == self._sig:
             return
         self._sig = sig
-        old, self._conf = (
-            self._conf,
-            _read_remote(self.conf_path, self.remote) if sig else None,
-        )
+        old = self._conf
+        self._conf = _read_remote(self.conf_path, self.remote) if sig else None
         if not (old and self._conf and old["ident"] == self._conf["ident"]):
             self._access, self._expires = "", 0.0  # signed in anew, or not at all
 
