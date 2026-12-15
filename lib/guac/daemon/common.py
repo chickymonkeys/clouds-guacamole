@@ -47,7 +47,8 @@ MAX_BROWSE_ENTRIES = 2000
 CLIENT_LINE_LIMIT = 1 << 20
 CLIENT_MAX_BUFFER = 8 << 20
 
-# Editor and download temp files: never worth waking the syncer for (they are filtered from sync too)
+# Editor and download temp files: never worth waking the syncer for. The default filters leave
+# them out of sync, but a folder's own rules may not
 _IGNORED_EVENT_NAMES = [
     ".~lock.*#",
     "~$*",
@@ -125,6 +126,14 @@ class Drive:
 
 
 @dataclass
+class Cursor:
+    """Where a cloud's change feed stood (cloud_changes), and when it was read."""
+
+    value: str  # empty: it couldn't be read
+    at: float  # time.monotonic(), as watched_since and modify_since it is compared with
+
+
+@dataclass
 class Folder:
     id: str
     remote: str
@@ -176,6 +185,25 @@ class Folder:
     stopping: bool = (
         False  # its running sync is winding down, and has no result to read
     )
+    # Watches (watching.py): none missed, unless watch_pending passes are still adding them,
+    # and since when every local change is seen (0: not now). Only a folder watched in full
+    # may skip a timed check (probing.py)
+    watch_complete: bool = False
+    watch_pending: int = 0
+    watched_since: float = 0.0  # time.monotonic(), as Cursor.at
+    watch_retry_at: float = 0.0  # when to walk a folder watched only in part again
+    # local's device and inode as last watched; None if its watches can't see every change
+    local_id: tuple[int, int] | None = None
+    # time.monotonic() since every watch also reports IN_MODIFY, only while a cursor is held
+    modify_since: float = 0.0
+    # The cloud's change cursor, in memory only: after a restart the first check is full, as
+    # inotify saw nothing while guacd was down. next_cursor is taken for the next sync (empty
+    # value: it couldn't be) and carried by it while it runs; cursor, once that one succeeded
+    next_cursor: Cursor | None = None
+    cursor: Cursor | None = None
+    # The last sync that succeeded: last_sync also counts checks skipped since
+    full_sync_at: float = 0.0
+    asking_cloud: str = ""  # "probe" or "cursor" while the cloud is being asked
 
 
 @dataclass

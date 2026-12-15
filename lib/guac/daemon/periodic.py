@@ -330,6 +330,7 @@ class PeriodicMixin(DaemonCore):
 
     def _filters_changed(self: "Daemon", f: Folder) -> None:
         self._check_filters(f)
+        self._forget_cursor(f)
         # Folders newly synced (or no longer) are watched (or not) from now on
         if f.watching or f.id in self._folder_wds:
             self._unwatch_folder(f.id)

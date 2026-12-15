@@ -128,7 +128,7 @@ class SyncingMixin(DaemonCore):
         return f.paused or self.cfg["work_offline"]
 
     def _folder_blocked(self, f: Folder) -> bool:
-        return bool(self._sync_held(f) or f.job_id or f.attention)
+        return bool(self._sync_held(f) or f.job_id or f.attention or f.asking_cloud)
 
     def _folder_due(self, f: Folder, now: float) -> bool:
         if self._folder_blocked(f):
@@ -198,7 +198,10 @@ class SyncingMixin(DaemonCore):
         now = time.time()
         # Kept folders never overlap (see _validate_local) and each sync has its own rclone
         # process, so folders of the same drive sync side by side
-        running = [f for f in self.folders.values() if f.job_id]
+        # A cursor is taken just before a sync: that sync has its place already
+        running = [
+            f for f in self.folders.values() if f.job_id or f.asking_cloud == "cursor"
+        ]
         # Local edits first, then never-synced folders, then routine checks
         order = sorted(
             self.folders.values(),
@@ -208,6 +211,10 @@ class SyncingMixin(DaemonCore):
             if len(running) >= MAX_SYNC_JOBS:
                 break
             if not self._folder_due(f, now) or f.remote not in self.remotes:
+                continue
+            if kind := self._ask_cloud_first(f, now):
+                if kind == "cursor":
+                    running.append(f)
                 continue
             try:
                 started = await self._start_sync(f)
@@ -290,6 +297,10 @@ class SyncingMixin(DaemonCore):
             f.recovery_attempted = True
             self._persist_folder(f)
         worker = await self._start_worker(f)
+        # It carries the cursor taken for it (next_cursor), from before it looks: whatever
+        # changes from now on, the next probe sees. Kept only if this sync succeeds
+        f.cursor = None
+        seen = f.last_event
         try:
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
         except Exception:
@@ -300,7 +311,8 @@ class SyncingMixin(DaemonCore):
         f.progress = {}
         f.run_had_changes = bool(f.dirty_since and not f.followup_only)
         f.dirty_since = 0
-        f.dirty_during_run = False
+        # A change while bisync was being asked may have come after it looked
+        f.dirty_during_run = f.last_event != seen
         f.followup_only = False
         f.force_next = False
         log.info(
@@ -403,6 +415,7 @@ class SyncingMixin(DaemonCore):
         now = time.time()
         was_resync = f.run_resync
         rerun, f.rerun = f.rerun, False
+        run_cursor, f.next_cursor = f.next_cursor, None
         f.job_id, f.progress = 0, {}
         conflicts = _parse_conflicts(text)
         # A later error doesn't undo conflict copies made earlier in this run.
@@ -424,7 +437,9 @@ class SyncingMixin(DaemonCore):
             # Rules changed while this sync ran: one more resync, with the new ones
             f.filters_md5 = f.run_filters_md5
             self._check_filters(f)
-            f.last_sync, f.last_changes = now, changes
+            f.last_sync = f.full_sync_at = now
+            f.last_changes = changes
+            f.cursor = run_cursor
             f.expected_checks = checks or f.expected_checks
             f.error = f.error_kind = f.attention = f.attention_code = ""
             f.backoff = 0

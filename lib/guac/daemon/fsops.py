@@ -6,9 +6,10 @@ import re
 import shutil
 import time
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
-from .. import config, paths
+from .. import config, paths, util
 from .common import UserError
 
 log = logging.getLogger("guac")
@@ -76,29 +77,86 @@ def _list_dirs(path: str, limit: int) -> list[str]:
     return sorted(names, key=str.lower)
 
 
+def _child_dirs(d: str, skip: Callable[[str], bool] | None) -> tuple[list[str], bool]:
+    """d's subdirectories to watch, and whether d could be read in full (gone counts)."""
+    children, read = [], True
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False) and (
+                        skip is None or not skip(entry.path)
+                    ):
+                        children.append(entry.path)
+                except OSError:
+                    read = False
+    except FileNotFoundError:
+        pass  # gone meanwhile: nothing left to watch
+    except OSError:
+        read = False
+    return children, read
+
+
 def _collect_dirs(
     top: str, limit: int, skip: Callable[[str], bool] | None = None
-) -> list[str]:
+) -> tuple[list[str], bool]:
+    """top and the directories below it, parents first, and whether that is all of them."""
     found = []
     stack = [top]
+    complete = True
     while stack and len(found) < limit:
         d = stack.pop()
         found.append(d)
-        try:
-            with os.scandir(d) as it:
-                for entry in it:
-                    try:
-                        if (
-                            entry.is_dir(follow_symlinks=False)
-                            and not entry.name.startswith(".Trash-")
-                            and (skip is None or not skip(entry.path))
-                        ):
-                            stack.append(entry.path)
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return found
+        children, read = _child_dirs(d, skip)
+        stack.extend(children)
+        complete = complete and read
+    return found, complete and not stack
+
+
+def _new_child_dirs(
+    dirs: list[str], known: AbstractSet[str], skip: Callable[[str], bool] | None
+) -> tuple[list[str], bool]:
+    """Subdirectories of dirs not in known, and whether every one of dirs could be read."""
+    new, complete = [], True
+    for d in dirs:
+        children, read = _child_dirs(d, skip)
+        new += [c for c in children if c not in known]
+        complete = complete and read
+    return new, complete
+
+
+def _dir_id(path: str) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+# Filesystems only this machine writes to, so inotify hears of every change. Not network or
+# FUSE ones, nor 9p or virtiofs: another machine's writes there send no event
+_LOCAL_FILESYSTEMS = frozenset(
+    {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs", "tmpfs"}
+)
+
+
+def _local_id(local: str) -> tuple[int, int] | None:
+    """local's device and inode if its watches can see every change in it, else None: on a
+    local filesystem, with nothing mounted inside it (no event says one was). OSError if
+    local can't be read."""
+    dir_id, real = _dir_id(local), os.path.realpath(local)
+    mounts = util.read_mountinfo()
+    holders = [m for m in mounts if real == m or real.startswith(m.rstrip("/") + "/")]
+    if not holders or mounts[max(holders, key=len)]["fstype"] not in _LOCAL_FILESYSTEMS:
+        return None
+    return None if any(m.startswith(real.rstrip("/") + "/") for m in mounts) else dir_id
+
+
+def _watches_see_all(local: str, dir_id: tuple[int, int]) -> bool:
+    """Whether local's watches still see every change in it: it is still the directory
+    watched (a parent renamed, or another directory put in its place, tells them nothing),
+    and nothing was mounted in it since."""
+    try:
+        return _local_id(local) == dir_id
+    except OSError:
+        return False
 
 
 def _relative(path: str, top: str) -> str:

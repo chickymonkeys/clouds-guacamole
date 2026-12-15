@@ -26,7 +26,8 @@ IN_ISDIR = 0x40000000
 IN_NONBLOCK = os.O_NONBLOCK
 IN_CLOEXEC = os.O_CLOEXEC
 
-# What a folder kept local is watched for: anything that changes its content or tree
+# What a folder kept local is watched for: anything that changes its content or tree. Not
+# IN_MODIFY, one event per write(): asked for only while a write would matter (probing.py)
 WATCH_MASK = (
     IN_CLOSE_WRITE
     | IN_ATTRIB
