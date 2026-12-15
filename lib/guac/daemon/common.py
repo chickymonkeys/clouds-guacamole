@@ -206,7 +206,9 @@ class Folder:
     cursor: Cursor | None = None
     # The last sync that succeeded: last_sync also counts checks skipped since
     full_sync_at: float = 0.0
-    asking_cloud: str = ""  # "probe" or "cursor" while the cloud is being asked
+    # "probe", "cursor" or "list" (its Drive items, probing.MAX_LISTINGS) while the cloud is
+    # asked. Taking a cursor holds a sync slot: the sync follows at once
+    asking_cloud: str = ""
 
 
 @dataclass

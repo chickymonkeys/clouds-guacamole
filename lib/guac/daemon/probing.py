@@ -25,6 +25,9 @@ CLOUD_TIMEOUT = 10.0  # longer, and the check runs in full rather than wait
 # Listing a Drive folder's items, a few seconds per thousand: longer, and its next probe goes
 # by the whole Drive. The largest kept so far, about 6000 items, took 16-18 s
 LIST_TIMEOUT = 60.0
+# Listings under way at once. They hold no sync slot (a sync of local edits never waits for
+# one, the folder's own or another's), nor a probe's
+MAX_LISTINGS = 2
 
 
 class ProbingMixin(DaemonCore):
@@ -137,6 +140,7 @@ class ProbingMixin(DaemonCore):
                     f.next_cursor = Cursor("", at)
                 cursor = f.next_cursor
                 if cursor.value and self._lists_ids(f):
+                    f.asking_cloud = "list"  # its sync slot free meanwhile
                     cursor.ids = await self._list_ids(f, cursor, acct)
                     if f.next_cursor is None:
                         # Forgotten while it listed (a write, a sync asked for): the sync
@@ -151,30 +155,39 @@ class ProbingMixin(DaemonCore):
         """Whether f's Drive items are listed after its cursor is taken, for its next probe
         to count their changes only, not any in the Drive. That takes seconds: only a routine
         check waits for it, not local edits, a sync asked for (due at 0), a first sync or a
-        resync. A Dropbox cursor is for the folder already."""
+        resync. Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this
+        time. A Dropbox cursor is for the folder already."""
         return (
             self.remotes.get(f.remote, {}).get("type") == "drive"
             and f.initialized
             and f.next_due > 0
             and not (f.dirty_since or f.resync_reason or f.force_next)
+            and sum(g.asking_cloud == "list" for g in self.folders.values())
+            < MAX_LISTINGS
         )
 
     async def _list_ids(
         self: "Daemon", f: Folder, cursor: Cursor, acct: cloud_changes.Account
     ) -> drive_folders.FolderIds | None:
         """f's Drive items, for cursor, or None: its next probe then goes by the whole Drive.
-        A local edit, or cursor forgotten, ends the listing: the sync it holds up starts."""
+        A local edit or cursor forgotten ends the listing, so that the sync it holds up
+        starts, and so does f removed, paused or offline: no sync follows."""
         started = time.monotonic()
         deadline = started + LIST_TIMEOUT
 
         def given_up() -> bool:
-            return bool(f.dirty_since) or f.next_cursor is not cursor
+            return bool(
+                f.dirty_since
+                or f.next_cursor is not cursor
+                or self.folders.get(f.id) is not f
+                or self._sync_held(f)
+            )
 
         def give_up() -> bool:  # asked from the listing's thread, between pages
             return given_up() or time.monotonic() > deadline
 
         try:
-            # It holds the sync's slot already: probes don't wait their turn behind it
+            # Not in the probes' two slots either: none waits its turn behind it
             ids = await self._cloud(
                 acct.folder_ids,
                 f.path,

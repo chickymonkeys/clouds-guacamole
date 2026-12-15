@@ -722,6 +722,97 @@ class DriveIds(Probing):
         self.assertEqual(await asyncio.gather(*listings), [IDS] * 3)
 
 
+class ListingSlots(Probing):
+    """Listings of Drive folders under way, while other folders sync."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        cfg = config.load()
+        for fid in "bcd":
+            local = self.root / f"kept-{fid}"
+            local.mkdir()
+            cfg["remotes"]["Cloud"]["folders"].append(
+                {"id": fid, "path": fid, "local": str(local)}
+            )
+        config.save(cfg)
+        self.d.cfg = config.load()
+        self.d._rebuild_folders()
+        for fid in "bcd":
+            g = self.d.folders[fid]
+            g.initialized, g.filters_md5 = True, self.f.filters_md5
+            await self.ready(g)
+        self.d.remotes["Cloud"]["type"] = "drive"
+        self.feed.answer = "changed"
+
+        def listing(give_up: Any) -> object:
+            stop = time.monotonic() + 5
+            while not give_up() and time.monotonic() < stop:
+                time.sleep(0.01)
+            raise cloud_changes.CloudError("given up")
+
+        self.feed.listing = listing
+
+    def listing(self) -> list[str]:
+        return sorted(f.id for f in self.d.folders.values() if f.asking_cloud == "list")
+
+    async def start_routine_checks(self, *fids: str) -> None:
+        for fid in fids:
+            self.d.folders[fid].next_due = time.time() - 1
+        lists = min(len(fids), probing.MAX_LISTINGS)
+        stop = time.monotonic() + 2
+        while len(self.listing()) < lists and time.monotonic() < stop:
+            await self.d._start_due_folders()
+            await asyncio.sleep(0.01)
+
+    async def test_an_edit_elsewhere_never_waits_for_listings(self) -> None:
+        """The review's case (test_slots.py), with the listings running for real."""
+        await self.start_routine_checks("a", "b", "c")
+        self.assertEqual(len(self.listing()), 2, "two at most")
+        d = self.d.folders["d"]
+        self.d._mark_folder_dirty(d, time.time() - 60)
+        stop = time.monotonic() + 1
+        while not d.job_id and time.monotonic() < stop:
+            await self.d._start_due_folders()
+            await asyncio.sleep(0.01)
+        self.assertTrue(d.job_id, "d's edit syncs while two folders list")
+        self.assertEqual(self.feed.calls.count("list"), 2)
+        self.assertIn(
+            "bisync c", self.feed.calls, "the third checked without a listing"
+        )
+        for f in self.d.folders.values():
+            f.paused = True  # ends the listings
+        await asyncio.gather(*self.d._tasks)
+
+    async def test_a_folder_paused_or_removed_while_it_lists_ends_it(self) -> None:
+        def pause() -> None:
+            self.f.paused = True
+
+        def remove() -> None:
+            cfg = config.load()
+            cfg["remotes"]["Cloud"]["folders"] = [
+                spec for spec in cfg["remotes"]["Cloud"]["folders"] if spec["id"] != "a"
+            ]
+            config.save(cfg)
+            self.d.cfg = config.load()
+            self.d._rebuild_folders()
+
+        for hold in (pause, remove):
+            with self.subTest(hold=hold.__name__):
+                self.feed.answer = "same"
+                await self.ready(self.f)
+                self.feed.answer = "changed"
+                self.feed.calls.clear()
+                await self.start_routine_checks("a")
+                self.assertEqual(self.listing(), ["a"])
+                hold()
+                started = time.monotonic()
+                with self.assertNoLogs("guac", "INFO"):
+                    await asyncio.gather(*self.d._tasks)
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertNotIn("bisync a", self.feed.calls)
+                self.f.paused = False
+
+
 class CloudCalls(MockedJobs):
     def test_a_silent_socket_gives_up_before_guacd_stops_waiting(self) -> None:
         self.assertLess(cloud_api.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
