@@ -576,7 +576,7 @@ class Secrets(Probing):
             raise urllib.error.HTTPError(req.full_url, 401, "no", Message(), body)
 
         with (
-            patch("urllib.request.urlopen", cloud),
+            patch.object(cloud_changes._OPENER, "open", cloud),
             self.assertLogs("guac", "DEBUG") as logs,
         ):
             await self.ready(self.f)

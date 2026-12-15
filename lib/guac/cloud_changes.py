@@ -43,6 +43,16 @@ _DRIVE_SCOPE = {
 _EARLY = 60.0  # an access token this close to expiring is refreshed first
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """The bearer token would go along to wherever a redirect points: any 3xx is an error."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects)
+
+
 class CloudError(Exception):
     """The cloud couldn't say. The message is only a status or a kind of failure."""
 
@@ -258,7 +268,7 @@ def _call(url: str, bearer: str, body: dict[str, Any] | None = None) -> dict[str
 
 def _request(req: urllib.request.Request) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with _OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:
             raw = resp.read(1 << 20)
     except urllib.error.HTTPError as e:
         e.close()

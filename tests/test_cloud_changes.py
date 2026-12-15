@@ -4,6 +4,7 @@
 python3 tests/test_cloud_changes.py
 """
 
+import http.server
 import io
 import json
 import os
@@ -18,7 +19,7 @@ import urllib.parse
 import urllib.request
 from email.message import Message
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
@@ -104,7 +105,7 @@ class Base(unittest.TestCase):
 
     def answers(self, *answers: object) -> Cloud:
         cloud = Cloud(*answers)
-        p = patch("urllib.request.urlopen", cloud)
+        p = patch.object(cloud_changes._OPENER, "open", cloud)
         p.start()
         self.addCleanup(p.stop)
         return cloud
@@ -217,6 +218,38 @@ class Rejected(Base):
                 )
 
 
+class Redirects(Base):
+    def test_a_redirect_is_an_error_and_the_token_stays_behind(self) -> None:
+        seen: list[tuple[str, str | None]] = []
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/changes":
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b'{"startPageToken": "1"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/changes"
+        with self.assertRaisesRegex(CloudError, "HTTP 302"):
+            cloud_changes._call(url, ACCESS)
+        self.assertEqual(seen, [("/changes", f"Bearer {ACCESS}")])
+
+
 class Drive(Base):
     def test_a_page_token_for_the_whole_account(self) -> None:
         acct = self.write("drive")
@@ -310,7 +343,7 @@ class Tokens(Base):
                 return io.BytesIO(b'{"access_token": "FRESH", "expires_in": 3600}')
             return io.BytesIO(b'{"startPageToken": "1"}')
 
-        with patch("urllib.request.urlopen", slow):
+        with patch.object(cloud_changes._OPENER, "open", slow):
             worker = threading.Thread(target=acct.take, args=("",))
             worker.start()
             self.assertTrue(asked.wait(5))
