@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from .. import cloud_changes, drive_changes
@@ -142,7 +142,7 @@ class ProbingMixin(DaemonCore):
                     )
                     f.next_cursor = Cursor("", at)
                 cursor = f.next_cursor
-                if cursor.value and self._lists_ids(f):
+                if cursor.value and self._will_list(f):
                     f.asking_cloud = "list"  # its sync slot free meanwhile
                     cursor.ids = await self._list_ids(f, cursor, acct)
                     if f.next_cursor is None:
@@ -154,7 +154,7 @@ class ProbingMixin(DaemonCore):
             f.asking_cloud = ""
             self.wake()
 
-    def _lists_ids(self, f: Folder) -> bool:
+    def _will_list(self, f: Folder) -> bool:
         """Whether f's Drive items are listed after its cursor is taken, for its next probe
         to count their changes only, not any in the Drive. That takes seconds: only a routine
         check waits for it, not local edits, a sync asked for, a first sync or a resync. Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this
@@ -190,11 +190,7 @@ class ProbingMixin(DaemonCore):
         # Not in the probes' two slots either: none waits its turn behind it
         listing = asyncio.ensure_future(
             self._cloud(
-                acct.folder_ids,
-                f.path,
-                give_up,
-                timeout=LIST_TIMEOUT,
-                slots=nullcontext(),
+                acct.folder_ids, f.path, give_up, timeout=LIST_TIMEOUT, pooled=False
             )
         )
         try:
@@ -284,12 +280,13 @@ class ProbingMixin(DaemonCore):
         fn: Callable[..., Any],
         *args: Any,
         timeout: float | None = None,
-        slots: AbstractContextManager[Any] | None = None,
+        pooled: bool = True,
     ) -> Any:
         """A call to the cloud on a thread of its own, given up on after CLOUD_TIMEOUT unless
-        timeout says otherwise, two at a time unless slots does. Not in fs_pool, whose
-        timeouts mean a folder is missing, nor in any pool: Python waits for a pool's threads
-        before it exits, and a call that hangs (DNS ignores timeouts) would hold up guacd's."""
+        timeout says otherwise. Pooled, it waits for one of the two slots probes share. The
+        thread is in no thread pool: fs_pool's timeouts mean a folder is missing, and Python
+        waits for a pool's threads before it exits, so a call that hangs (DNS ignores
+        timeouts) would hold up guacd's."""
         loop = asyncio.get_running_loop()
         answer: asyncio.Future[Any] = loop.create_future()
 
@@ -302,7 +299,7 @@ class ProbingMixin(DaemonCore):
                 answer.set_exception(error)
 
         def run() -> None:
-            with slots or self._cloud_slots:
+            with self._cloud_slots if pooled else nullcontext():
                 if answer.done() or self._stop.is_set():
                     return  # given up on while it waited its turn
                 try:
