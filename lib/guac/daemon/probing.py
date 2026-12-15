@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .. import cloud_changes
 from .common import Cursor, Folder
 from .core import DaemonCore
-from .fsops import _watched_here
+from .fsops import inotify_sees_all
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -71,8 +71,10 @@ class ProbingMixin(DaemonCore):
         probe may make the check unneeded; a cursor taken before a sync lets the next check
         ask. The scheduler is woken when the answer is in."""
         acct = self._cloud_account(f.remote)
-        if acct is None or not self.online:
-            return False  # without a network the sync just starts, and waits as it does
+        # Without a network the sync just starts, and waits as it does. A folder inotify
+        # can't vouch for (local_id None) never skips: nothing to ask either
+        if acct is None or not self.online or f.local_id is None:
+            return False
         if self._may_skip(f, now):
             f.asking_cloud = "probe"
         elif f.next_cursor is None and f.watched_since and not f.backoff:
@@ -93,6 +95,7 @@ class ProbingMixin(DaemonCore):
                 f.next_cursor is None
                 and self.folders.get(f.id) is f
                 and self.online
+                and f.watched_since
                 and not self._sync_held(f)
             ):
                 f.asking_cloud = "cursor"
@@ -114,7 +117,7 @@ class ProbingMixin(DaemonCore):
     async def _probe(self: "Daemon", f: Folder, acct: cloud_changes.Account) -> bool:
         """Whether f's check was skipped."""
         cursor = f.cursor
-        if cursor is None:
+        if cursor is None or not await self._inotify_sees_all(f):
             return False
         try:
             new = await self._cloud(acct.probe, cursor.value)
@@ -134,10 +137,7 @@ class ProbingMixin(DaemonCore):
         f.cursor = Cursor(new, cursor.at) if new else None
         if not new:
             return False
-        if not await self._watched_here(f):
-            f.cursor = (
-                None  # the watches vouch for nothing there: the check runs in full
-            )
+        if not await self._inotify_sees_all(f):  # again, right before skipping
             return False
         now = time.time()
         # Anything may have happened while it waited: an edit, a sync asked for, removal
@@ -153,15 +153,22 @@ class ProbingMixin(DaemonCore):
         self.mark()
         return True
 
-    async def _watched_here(self: "Daemon", f: Folder) -> bool:
-        """Whether its watches still vouch for f.local: a full check runs if not, or if
-        nobody can tell."""
-        if f.local_id is None:
-            return False
+    async def _inotify_sees_all(self: "Daemon", f: Folder) -> bool:
+        """Whether f's watches still vouch for f.local. If not, or if nobody can tell, the
+        cursor goes and the check runs in full; if not, the folder at that path is watched
+        anew too, and asks nothing more if inotify can't see all of it."""
         try:
-            return await self.fs(_watched_here, f.local, f.local_id, timeout=2)
+            if f.local_id and await self.fs(
+                inotify_sees_all, f.local, f.local_id, timeout=2
+            ):
+                return True
         except asyncio.TimeoutError:
+            f.cursor = None
             return False
+        f.cursor = None
+        self._unwatch_folder(f.id)
+        self._watch_folder(f)
+        return False
 
     async def _cloud(self, fn: Callable[..., Any], *args: Any) -> Any:
         """A call to the cloud on a thread of its own, two at a time. Not in fs_pool, whose

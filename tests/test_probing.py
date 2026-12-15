@@ -76,19 +76,21 @@ class Probing(MockedJobs):
         mounts = patch.object(util, "read_mountinfo", lambda: dict(self.mounts))
         mounts.start()
         self.addCleanup(mounts.stop)
+        self.ino = FakeInotify()
         await self.ready(self.f)
 
-    @staticmethod
-    def watched(f: Folder) -> None:
-        """Every directory of f watched, as a watch pass a minute ago would leave it."""
-        f.watching = f.watch_complete = True
-        f.watched_since = time.monotonic() - 60
-        st = os.stat(f.local)
-        f.local_id = (st.st_dev, st.st_ino)
+    async def watched(self, f: Folder) -> None:
+        """Every directory of f watched, by a real watch pass on a stand-in for inotify."""
+        if isinstance(self.d._watch_folder, Mock):
+            del self.d._watch_folder  # the real one
+        self.d.inotify = cast(Inotify, self.ino)
+        self.d._watch_folder(f)
+        await asyncio.gather(*self.d._tasks)
+        self.assertTrue(f.watched_since)
 
     async def ready(self, f: Folder) -> None:
         """f fully watched, after a full sync that succeeded: its next check may be left out."""
-        self.watched(f)
+        await self.watched(f)
         f.next_due = 0
         self.d._forget_cursor(f)
         await self.passes()
@@ -206,12 +208,12 @@ class Skipping(Probing):
                     self.f.watched_since if flip is gap_since_the_sync else 0
                 )
                 await self.assert_runs_without_asking()
+                self.f.watch_pending -= flip is pending
 
     async def test_a_clock_set_back_cannot_hide_a_gap_in_watching(self) -> None:
         await self.assert_skipped()
-        self.f.watched_since = (
-            0  # a gap since the last full sync, then all watched again
-        )
+        # A gap since the last full sync, then all watched again
+        self.f.watched_since = 0
         with patch("time.time", Mock(return_value=time.time() - 3600)):
             self.d._watch_changed(self.f)  # after the clock went back an hour
         self.assertTrue(await self.check())
@@ -251,7 +253,7 @@ class Skipping(Probing):
         d._stop_worker = AsyncMock()
         self.d, self.f = d, d.folders["a"]
         self.f.initialized = True
-        self.watched(self.f)
+        await self.watched(self.f)
         d.engine_state = "running"
         await self.assert_runs_without_asking()
         await self.assert_skipped()
@@ -306,15 +308,9 @@ class Skipping(Probing):
 class LocalChanges(Probing):
     """What inotify reports, as a folder's own rules see it."""
 
-    async def asyncSetUp(self) -> None:
-        await super().asyncSetUp()
-        self.ino = FakeInotify()
-        self.d.inotify = cast(Inotify, self.ino)
-        self.d._wd[7] = (self.f.id, self.f.local)
-
     def event(self, name: str, mask: int = IN_CLOSE_WRITE) -> None:
         (self.local / name).write_text("edited")
-        self.ino.events.append(Event(7, mask, 0, name))
+        self.ino.events.append(Event(self.ino.wds[str(self.local)], mask, 0, name))
         self.d._on_inotify()
         if self.f.dirty_since:  # settled, as if a minute ago
             self.f.dirty_since = self.f.last_event = time.time() - 60
@@ -371,6 +367,34 @@ class LocalChanges(Probing):
         self.local.mkdir()
         (self.local / "new.md").write_text("unseen")
         self.assertTrue(await self.check())
+        # The folder now at that path is the one watched, and vouched for from then on
+        st = self.local.stat()
+        self.assertEqual(self.f.local_id, (st.st_dev, st.st_ino))
+        # A full sync of it, unless the one above already took its cursor once watched
+        await self.check()
+        await self.assert_skipped()
+
+    async def test_a_folder_that_can_never_skip_asks_the_cloud_nothing(self) -> None:
+        root = str(self.root.resolve())
+        self.mounts = {
+            "/": {"fstype": "ext4", "source": "x"},
+            root: {"fstype": "nfs4", "source": "server:/x"},
+        }
+        await self.ready(self.f)
+        start = len(self.feed.calls)
+        for _ in range(3):
+            self.assertTrue(await self.check())
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        self.assertTrue(await self.check(), "a local edit")
+        self.assertEqual(self.feed.calls[start:], ["bisync a"] * 4)
+
+    async def test_a_folder_found_on_a_network_mount_later_asks_nothing(self) -> None:
+        root = str(self.root.resolve())
+        self.mounts[root] = {"fstype": "nfs4", "source": "server:/x"}
+        start = len(self.feed.calls)
+        for _ in range(3):
+            self.assertTrue(await self.check())
+        self.assertEqual(self.feed.calls[start:], ["bisync a"] * 3)
 
     async def test_a_folder_inotify_cannot_vouch_for_runs_the_check(self) -> None:
         root = str(self.root.resolve())

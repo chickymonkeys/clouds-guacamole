@@ -136,21 +136,26 @@ LOCAL_FILESYSTEMS = frozenset(
 )
 
 
-def _watched_here(local: str, dir_id: tuple[int, int]) -> bool:
-    """Whether local's watches see every change in it: it is still the directory watched (a
-    parent renamed, or another directory put in its place, tells them nothing), on a local
-    filesystem, with nothing mounted inside it (no event says one was)."""
-    try:
-        if _dir_id(local) != dir_id:
-            return False
-        real = os.path.realpath(local)
-    except OSError:
-        return False
+def _local_id(local: str) -> tuple[int, int] | None:
+    """local's device and inode if its watches can see every change in it, else None: on a
+    local filesystem, with nothing mounted inside it (no event says one was). OSError if
+    local can't be read."""
+    dir_id, real = _dir_id(local), os.path.realpath(local)
     mounts = util.read_mountinfo()
     holders = [m for m in mounts if real == m or real.startswith(m.rstrip("/") + "/")]
     if not holders or mounts[max(holders, key=len)]["fstype"] not in LOCAL_FILESYSTEMS:
+        return None
+    return None if any(m.startswith(real.rstrip("/") + "/") for m in mounts) else dir_id
+
+
+def inotify_sees_all(local: str, dir_id: tuple[int, int]) -> bool:
+    """Whether local's watches still see every change in it: it is still the directory
+    watched (a parent renamed, or another directory put in its place, tells them nothing),
+    and nothing was mounted in it since."""
+    try:
+        return _local_id(local) == dir_id
+    except OSError:
         return False
-    return not any(m.startswith(real.rstrip("/") + "/") for m in mounts)
 
 
 def _relative(path: str, top: str) -> str:
