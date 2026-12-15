@@ -231,6 +231,16 @@ class RealBisyncHandover(RecoverySandbox):
         self.assertEqual(self.state()["state"], "synced")
         self.assertEqual((self.cloud / "a.log").read_text(), "v2\n")
 
+    async def test_a_bad_rule_names_filters_txt(self) -> None:
+        text = paths.filters_file().read_text() + "-oops\n"
+        config.write_text_atomic(paths.filters_file(), text)
+        self.d._global_filters_changed()
+        await self.sync()
+        shown = self.f.attention + self.f.error
+        self.assertIn('"-oops"', shown)
+        self.assertIn(str(paths.filters_file()), shown)
+        self.assertNotIn(str(self.compiled), shown)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -463,9 +463,11 @@ class SyncingMixin(DaemonCore):
                 f" [{len(conflicts)} conflict(s)]" if conflicts else "",
             )
         else:
+            # A bad rule is in the user's file, not in the copy bisync names
+            named = (str(paths.rclone_filters_file(f.id)), str(self._filters_of(f)[0]))
             d = sync_failure.diagnose(
-                err,
-                text,
+                err.replace(*named),
+                text.replace(*named),
                 sync_failure.Run(
                     remote=f.remote,
                     path=f.path,
