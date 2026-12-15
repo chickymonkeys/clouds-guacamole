@@ -197,10 +197,9 @@ class Folder:
     # time.monotonic() since every watch also reports IN_MODIFY, only while a cursor is held
     modify_since: float = 0.0
     # The cloud's change cursor, in memory only: after a restart the first check is full, as
-    # inotify saw nothing while guacd was down. Taken for the next sync (empty value: it
-    # couldn't be), carried by the running one, and kept once that one succeeded
+    # inotify saw nothing while guacd was down. next_cursor is taken for the next sync (empty
+    # value: it couldn't be) and carried by it while it runs; cursor, once that one succeeded
     next_cursor: Cursor | None = None
-    run_cursor: Cursor | None = None
     cursor: Cursor | None = None
     # The last sync that succeeded: last_sync also counts checks skipped since
     full_sync_at: float = 0.0

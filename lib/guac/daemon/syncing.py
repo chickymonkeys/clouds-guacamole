@@ -297,9 +297,9 @@ class SyncingMixin(DaemonCore):
             f.recovery_attempted = True
             self._persist_folder(f)
         worker = await self._start_worker(f)
-        # Taken before this sync looks: whatever changes from now on, the next probe sees.
-        # Kept only if it succeeds
-        f.run_cursor, f.next_cursor, f.cursor = f.next_cursor, None, None
+        # It carries the cursor taken for it (next_cursor), from before it looks: whatever
+        # changes from now on, the next probe sees. Kept only if this sync succeeds
+        f.cursor = None
         seen = f.last_event
         try:
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
@@ -415,7 +415,7 @@ class SyncingMixin(DaemonCore):
         now = time.time()
         was_resync = f.run_resync
         rerun, f.rerun = f.rerun, False
-        run_cursor, f.run_cursor = f.run_cursor, None
+        run_cursor, f.next_cursor = f.next_cursor, None
         f.job_id, f.progress = 0, {}
         conflicts = _parse_conflicts(text)
         # A later error doesn't undo conflict copies made earlier in this run.

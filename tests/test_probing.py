@@ -281,11 +281,11 @@ class Skipping(Probing):
         self.f.next_due = 0
         await self.passes()
         self.assertEqual(self.feed.calls[-2:], ["take", "bisync a"])
-        self.assertEqual(self.f.run_cursor and self.f.run_cursor.value, "c2")
+        self.assertEqual(self.f.next_cursor and self.f.next_cursor.value, "c2")
         self.assertIsNone(self.f.cursor, "not trusted until the sync succeeds")
         await self.d._finish_sync(self.f, self.failed_job("x"))
         self.assertIsNone(self.f.cursor)
-        self.assertIsNone(self.f.run_cursor)
+        self.assertIsNone(self.f.next_cursor)
         # Its retry doesn't wait on the cloud first: that may well be what failed
         self.f.retry_at, self.f.last_event = 0, time.time() - 60
         await self.passes()

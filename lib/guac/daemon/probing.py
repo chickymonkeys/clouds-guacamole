@@ -75,7 +75,7 @@ class ProbingMixin(DaemonCore):
     def _forget_cursor(self, f: Folder) -> None:
         """The next check runs in full, also once a sync under way ends: what the user asks
         for, and a sync with rules that changed."""
-        f.cursor = f.run_cursor = None
+        f.cursor = f.next_cursor = None
 
     def _ask_cloud_first(self: "Daemon", f: Folder, now: float) -> bool:
         """For a folder due to sync: whether the cloud is asked first, in the background. A
