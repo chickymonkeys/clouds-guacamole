@@ -96,7 +96,7 @@ class ProbingMixin(DaemonCore):
                 and not self._sync_held(f)
             ):
                 f.asking_cloud = "cursor"
-                at = time.time()
+                at = time.monotonic()
                 try:
                     f.next_cursor = Cursor(await self._cloud(acct.take, f.path), at)
                 except Exception as e:  # noqa: BLE001 - whatever it was, the sync runs
@@ -125,7 +125,7 @@ class ProbingMixin(DaemonCore):
                 _reason(e),
             )
             # Nor would it give a new cursor now: the sync starts without waiting for one
-            f.next_cursor = f.next_cursor or Cursor("", time.time())
+            f.next_cursor = f.next_cursor or Cursor("", time.monotonic())
             new = None
         if f.cursor is not cursor:
             return False  # forgotten meanwhile

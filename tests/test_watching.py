@@ -82,7 +82,7 @@ class FullyWatched(MockedJobs):
         await self.watch()
         self.assertEqual(len(self.ino.wds), 4)
         self.assertTrue(self.f.watch_complete)
-        self.assertAlmostEqual(self.f.watched_since, time.time(), delta=2)
+        self.assertAlmostEqual(self.f.watched_since, time.monotonic(), delta=2)
         st = self.local.stat()
         self.assertEqual(self.f.local_id, (st.st_dev, st.st_ino))
 
@@ -142,7 +142,7 @@ class FullyWatched(MockedJobs):
         self.assertEqual(self.f.watched_since, 0, "not yet: its watch is still coming")
         await asyncio.gather(*self.d._tasks)
         self.assertIn(str(self.local / "new"), self.ino.wds)
-        self.assertAlmostEqual(self.f.watched_since, time.time(), delta=2)
+        self.assertAlmostEqual(self.f.watched_since, time.monotonic(), delta=2)
         self.ino.refuse = {str(self.local / "new2"): errno.EACCES}
         (self.local / "new2").mkdir()
         self.event(str(self.local), IN_CREATE | IN_ISDIR, "new2")

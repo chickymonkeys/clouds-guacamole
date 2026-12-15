@@ -130,7 +130,7 @@ class Cursor:
     """Where a cloud's change feed stood (cloud_changes), and when it was read."""
 
     value: str  # empty: it couldn't be read
-    at: float
+    at: float  # time.monotonic(): only ever compared with watched_since
 
 
 @dataclass
@@ -190,7 +190,7 @@ class Folder:
     # may skip a timed check (probing.py)
     watch_complete: bool = False
     watch_pending: int = 0
-    watched_since: float = 0.0
+    watched_since: float = 0.0  # time.monotonic(), as Cursor.at
     watch_retry_at: float = 0.0  # when to walk a folder watched only in part again
     local_id: tuple[int, int] | None = None  # local's device and inode, as last watched
     # The cloud's change cursor, in memory only: after a restart the first check is full, as

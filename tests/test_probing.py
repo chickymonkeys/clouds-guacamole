@@ -82,7 +82,7 @@ class Probing(MockedJobs):
     def watched(f: Folder) -> None:
         """Every directory of f watched, as a watch pass a minute ago would leave it."""
         f.watching = f.watch_complete = True
-        f.watched_since = time.time() - 60
+        f.watched_since = time.monotonic() - 60
         st = os.stat(f.local)
         f.local_id = (st.st_dev, st.st_ino)
 
@@ -195,7 +195,7 @@ class Skipping(Probing):
             f.watch_pending = 1
 
         def gap_since_the_sync(f: Folder) -> None:
-            f.watched_since = time.time()
+            f.watched_since = time.monotonic()
 
         for flip in (unwatched, incomplete, pending, gap_since_the_sync):
             with self.subTest(flip=flip.__name__):
@@ -206,6 +206,15 @@ class Skipping(Probing):
                     self.f.watched_since if flip is gap_since_the_sync else 0
                 )
                 await self.assert_runs_without_asking()
+
+    async def test_a_clock_set_back_cannot_hide_a_gap_in_watching(self) -> None:
+        await self.assert_skipped()
+        self.f.watched_since = (
+            0  # a gap since the last full sync, then all watched again
+        )
+        with patch("time.time", Mock(return_value=time.time() - 3600)):
+            self.d._watch_changed(self.f)  # after the clock went back an hour
+        self.assertTrue(await self.check())
 
     async def test_a_lost_cursor_runs_the_check(self) -> None:
         async def failed_sync() -> None:

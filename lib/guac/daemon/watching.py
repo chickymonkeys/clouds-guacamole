@@ -75,7 +75,7 @@ class WatchingMixin(DaemonCore):
         if not (f.watching and f.watch_complete and not f.watch_pending):
             f.watched_since = 0.0
         elif not f.watched_since:
-            f.watched_since = time.time()
+            f.watched_since = time.monotonic()
 
     async def _add_watches(self: "Daemon", f: Folder, top: str) -> None:
         try:
