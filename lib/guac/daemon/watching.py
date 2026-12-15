@@ -17,6 +17,7 @@ from ..inotify import (
     IN_MOVED_TO,
     IN_Q_OVERFLOW,
     IN_UNMOUNT,
+    WATCH_MASK,
     Inotify,
 )
 from .common import _IGNORED_EVENT_RE, MAX_WATCH_DIRS, Folder
@@ -151,7 +152,9 @@ class WatchingMixin(DaemonCore):
             if self.folders.get(f.id) is not f:
                 return False
             try:
-                wd = inotify.add_watch(d)
+                wd = inotify.add_watch(
+                    d, WATCH_MASK | (IN_MODIFY if f.modify_since else 0)
+                )
             except OSError as e:
                 if e.errno == errno.ENOSPC:
                     f.watch_error = "Too many folders to watch (raise fs.inotify.max_user_watches); syncing on a timer"
@@ -164,10 +167,34 @@ class WatchingMixin(DaemonCore):
             wds.add(wd)
         return complete
 
+    def _watch_modify(self, f: Folder, on: bool) -> None:
+        """Have every watch of f report IN_MODIFY (a write, before the file is closed), or
+        stop. Wanted only while f holds a cloud cursor, which the first write forgets: else
+        every write() would wake guacd. Adding a watch again changes its mask in place,
+        losing no event. A path gone, or now another directory, means not every watch asks."""
+        f.modify_since = 0.0
+        if self.inotify is None:
+            return
+        every = True
+        for wd in list(self._folder_wds.get(f.id, ())):
+            try:
+                new = self.inotify.add_watch(
+                    self._wd[wd][1], WATCH_MASK | (IN_MODIFY if on else 0)
+                )
+                if new != wd:
+                    every = False
+                    if new not in self._wd:
+                        self.inotify.rm_watch(new)  # not one of ours
+            except (OSError, KeyError):
+                every = False
+        if on and every:
+            f.modify_since = time.monotonic()
+
     def _unwatch_folder(self, fid: str) -> None:
         f = self.folders.get(fid)
         if f is not None:
             f.watch_complete = False
+            f.modify_since = 0.0
             self._watch_changed(f)
         for wd in self._folder_wds.pop(fid, set()):
             self._wd.pop(wd, None)
@@ -187,6 +214,7 @@ class WatchingMixin(DaemonCore):
             self._events_lost(now)  # with whatever was read before the error
             return
         touched: set[str] = set()
+        quieted: set[str] = set()
         for ev in events:
             if ev.mask & IN_Q_OVERFLOW:
                 self._events_lost(now)
@@ -207,15 +235,12 @@ class WatchingMixin(DaemonCore):
             if f is None:
                 continue
             if ev.mask & IN_MODIFY:
-                # A write, one of many until the file is closed: closing it wakes the
-                # syncer. Until then no check may be skipped past it
-                if (f.cursor or f.run_cursor) and not (
-                    ev.name
-                    and self._matcher(f).ignored(
-                        _relative(os.path.join(dirpath, ev.name), f.local), False
-                    )
-                ):
-                    self._forget_cursor(f)
+                # The first write, of any name, since a cursor was taken: the cursor goes,
+                # and so does IN_MODIFY until the next one. Closing the file wakes the syncer
+                self._forget_cursor(f)
+                if fid not in quieted:
+                    quieted.add(fid)
+                    self._watch_modify(f, False)
                 continue
             # Never-synced files and folders never wake the syncer
             if ev.name and self._matcher(f).ignored(

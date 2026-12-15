@@ -43,8 +43,8 @@ class ProbingMixin(DaemonCore):
         return bool(
             c
             and c.value
-            and f.watched_since
-            and f.watched_since <= c.at
+            and 0 < f.watched_since <= c.at
+            and 0 < f.modify_since <= c.at
             and f.initialized
             and not (
                 self._sync_held(f)
@@ -99,6 +99,9 @@ class ProbingMixin(DaemonCore):
                 and not self._sync_held(f)
             ):
                 f.asking_cloud = "cursor"
+                self._watch_modify(
+                    f, True
+                )  # before `at`: from then on a write forgets it
                 at = time.monotonic()
                 try:
                     f.next_cursor = Cursor(await self._cloud(acct.take, f.path), at)

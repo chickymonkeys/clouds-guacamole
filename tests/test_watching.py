@@ -22,15 +22,16 @@ sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
 from guac.daemon import watching
+from guac.daemon.common import Cursor
 from guac.inotify import (
     IN_CREATE,
     IN_DELETE_SELF,
     IN_IGNORED,
     IN_ISDIR,
-    IN_MODIFY,
     IN_MOVE_SELF,
     IN_Q_OVERFLOW,
     IN_UNMOUNT,
+    WATCH_MASK,
     Event,
     Inotify,
 )
@@ -45,8 +46,10 @@ class FakeInotify:
         self.events: list[Event] = []
         # path: directories made in it after it was listed, before its watch came
         self.made_meanwhile: dict[str, list[Path]] = {}
+        self.masks: dict[str, int] = {}
 
-    def add_watch(self, path: str) -> int:
+    def add_watch(self, path: str, mask: int = WATCH_MASK) -> int:
+        self.masks[path] = mask
         if path in self.refuse:
             raise OSError(self.refuse[path], os.strerror(self.refuse[path]))
         for d in self.made_meanwhile.pop(path, []):
@@ -95,16 +98,6 @@ class FullyWatched(MockedJobs):
                 self.assertTrue(self.f.watching)
                 self.assertFalse(self.f.watch_complete)
                 self.assertEqual(self.f.watched_since, 0)
-
-    def test_the_kernel_tells_of_a_write_before_the_file_is_closed(self) -> None:
-        ino = Inotify()
-        self.addCleanup(ino.close)
-        ino.add_watch(str(self.local))
-        with open(self.local / "app.log", "w") as fh:
-            ino.read()
-            fh.write("a line\n")
-            fh.flush()
-            self.assertIn(IN_MODIFY, [e.mask & IN_MODIFY for e in ino.read()])
 
     async def test_a_trash_folder_is_watched_when_it_syncs(self) -> None:
         trash = self.local / ".Trash-1000" / "files"
@@ -250,6 +243,57 @@ class FullyWatched(MockedJobs):
         await self.watch()
         self.d._unwatch_folder("a")
         self.assertEqual(self.f.watched_since, 0)
+
+
+class Writes(MockedJobs):
+    """A file written before it is closed, as the kernel reports it to a real inotify."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        (self.local / "sub").mkdir()
+        self.d.inotify = Inotify()
+        self.addCleanup(self.d.inotify.close)
+        del self.d._watch_folder  # the real one
+        self.d._watch_folder(self.f)
+        await asyncio.gather(*self.d._tasks)
+        self.log = os.open(self.local / "sub" / "app.log", os.O_WRONLY | os.O_CREAT)
+        self.addCleanup(os.close, self.log)
+        self.d.inotify.read()  # its creation
+
+    def wake_ups(self, writes: int) -> int:
+        """How many of these writes found events to read, as guacd's reader would."""
+        assert self.d.inotify is not None
+        woken = 0
+        for _ in range(writes):
+            os.write(self.log, b"a line\n")
+            woken += bool(self.d.inotify.read())
+        return woken
+
+    async def test_a_long_write_wakes_nothing_while_no_cursor_is_held(self) -> None:
+        self.assertEqual(self.wake_ups(200), 0)
+
+    async def test_the_first_write_forgets_the_cursor_and_quiets_the_rest(self) -> None:
+        self.f.cursor = Cursor("c", time.monotonic())
+        self.d._watch_modify(self.f, True)
+        self.assertTrue(self.f.modify_since)
+        os.write(self.log, b"first\n")
+        self.d._on_inotify()
+        self.assertIsNone(self.f.cursor)
+        self.assertEqual(self.f.modify_since, 0)
+        self.assertFalse(self.f.dirty_since, "closing the file wakes the syncer")
+        self.assertEqual(self.wake_ups(200), 0, "the other writes wake nothing")
+
+    async def test_a_new_directory_gets_the_mask_of_the_moment(self) -> None:
+        self.f.cursor = Cursor("c", time.monotonic())
+        self.d._watch_modify(self.f, True)
+        (self.local / "new").mkdir()
+        self.d._on_inotify()
+        await asyncio.gather(*self.d._tasks)
+        fd = os.open(self.local / "new" / "x.log", os.O_WRONLY | os.O_CREAT)
+        self.addCleanup(os.close, fd)
+        os.write(fd, b"x")
+        self.d._on_inotify()
+        self.assertIsNone(self.f.cursor, "the new directory reported the write")
 
 
 if __name__ == "__main__":

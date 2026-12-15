@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO))
 from guac import cloud_changes, config, filters, util
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
-from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, Event, Inotify
+from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
 from tests.recovery_sandbox import MockedJobs
 from tests.test_watching import FakeInotify
@@ -350,9 +350,22 @@ class LocalChanges(Probing):
         await self.d._finish_sync(self.f, {"success": True})
         self.assertIsNone(self.f.cursor)
 
-    async def test_a_write_to_a_file_never_synced_changes_nothing(self) -> None:
-        self.event("x.tmp", IN_MODIFY)
+    async def test_writes_are_asked_for_from_before_the_cursor_is_taken(self) -> None:
         await self.assert_skipped()
+        cursor = self.f.cursor
+        assert cursor is not None
+        self.assertLess(0, self.f.modify_since)
+        self.assertLessEqual(self.f.modify_since, cursor.at)
+        self.assertEqual(self.ino.masks[str(self.local)], WATCH_MASK | IN_MODIFY)
+        self.event("app.log", IN_MODIFY)
+        self.assertEqual(self.ino.masks[str(self.local)], WATCH_MASK, "quiet again")
+        self.assertTrue(await self.check())
+        for since in (0.0, cursor.at + 1):
+            with self.subTest(modify_since=since):
+                await self.ready(self.f)
+                await self.assert_skipped()
+                self.f.modify_since = since  # dropped, or asked for only after the take
+                self.assertTrue(await self.check())
 
     async def test_a_folder_moved_away_through_a_parent_runs_the_check(self) -> None:
         await self.assert_skipped()
