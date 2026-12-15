@@ -93,14 +93,16 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
         items = list(_list(ask, f"({q})", fields, give_up))
         if not items and len(group) > 1:
             # Drive sometimes answers "a in parents or b in parents" with nothing (rclone
-            # #3114, #4289): only a folder asked alone is believed empty, and once seen,
-            # as rclone does, every folder left is asked alone
-            group_size = 1
+            # #3114, #4289): only a folder asked alone is believed empty
             items = [
                 i
                 for one in group
                 for i in _list(ask, f"'{one}' in parents", fields, give_up)
             ]
+            if items:
+                # Not just empty folders, then, but the bug: as rclone does, every
+                # folder left is asked alone
+                group_size = 1
         for item in items:
             if not _plain(item):
                 return None

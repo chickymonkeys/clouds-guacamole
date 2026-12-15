@@ -143,7 +143,7 @@ class Listing(unittest.TestCase):
         self.assertEqual(ask.query(53)["q"], "('s50' in parents) and trashed = false")
         self.assertEqual(len(ask.urls), 54)
 
-    def test_once_a_group_answered_nothing_every_folder_left_is_asked_alone(
+    def test_once_drive_hid_a_folder_s_items_every_folder_left_is_asked_alone(
         self,
     ) -> None:
         subs = [item(f"s{i}", FOLDER) for i in range(50)]
@@ -151,7 +151,8 @@ class Listing(unittest.TestCase):
             {"files": [item("f", FOLDER)]},
             {"files": [*subs, item("a", FOLDER), item("b", FOLDER)]},
             {"files": []},  # s0..s49 together: Drive's bug, or all empty
-            *[{"files": []}] * 50,  # each alone
+            *[{"files": []}] * 49,  # each alone: s0..s48 empty,
+            {"files": [item("s49x")]},  # but not s49: the bug
             {"files": [item("a1")]},  # a, then b: alone too, not together
             {"files": [item("b1")]},
         )
@@ -159,6 +160,24 @@ class Listing(unittest.TestCase):
         assert ids is not None
         self.assertEqual(ask.query(53)["q"], "('a' in parents) and trashed = false")
         self.assertEqual(ask.query(54)["q"], "('b' in parents) and trashed = false")
+        self.assertLessEqual({"s49x", "a1", "b1"}, ids.inside)
+        self.assertEqual(ask.answers, [])
+
+    def test_fifty_empty_folders_leave_folders_asked_together(self) -> None:
+        """As rclone: every folder asked alone was empty, so it was no bug."""
+        subs = [item(f"s{i}", FOLDER) for i in range(50)]
+        ask = Ask(
+            {"files": [item("f", FOLDER)]},
+            {"files": [*subs, item("a", FOLDER), item("b", FOLDER)]},
+            {"files": []},  # s0..s49 together
+            *[{"files": []}] * 50,  # and each alone: all empty
+            {"files": [item("a1"), item("b1")]},  # a and b together
+        )
+        ids = listed(ask, "f", never)
+        assert ids is not None
+        self.assertEqual(
+            ask.query(53)["q"], "('a' in parents or 'b' in parents) and trashed = false"
+        )
         self.assertLessEqual({"a1", "b1"}, ids.inside)
         self.assertEqual(ask.answers, [])
 
