@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from guac import config, filters
-from guac.compiled_filters import MAX_LINE_BYTES, compile_rules, rules_digest
+from guac.compiled_filters import MAX_LINE_BYTES, compile_rules, compiled_digest
 
 # Names chosen to sit on the edges of the rules below: directories named like file patterns,
 # the same name at the top and deeper, case, spaces, commas, braces and other characters
@@ -207,8 +207,8 @@ class CompileTests(unittest.TestCase):
     def test_same_rules_same_text(self) -> None:
         text = filters.override_text(FOLDER_PATTERNS)
         self.assertEqual(compile_rules(text), compile_rules(text))
-        self.assertEqual(rules_digest(compile_rules(text)), filters.digest(text))
-        self.assertEqual(rules_digest(text), filters.digest(text))
+        self.assertEqual(compiled_digest(compile_rules(text)), filters.digest(text))
+        self.assertEqual(compiled_digest(text), "", "not compiled")
         self.assertNotEqual(
             compile_rules(text), compile_rules(text + "- *.new\n"), "an edit shows"
         )

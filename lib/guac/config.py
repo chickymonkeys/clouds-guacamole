@@ -104,10 +104,14 @@ def write_json_atomic(path: Path, data: Any) -> None:
 
 
 def write_text_atomic(path: Path, text: str) -> None:
+    write_bytes_atomic(path, text.encode("utf-8"))
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
     # Through a symlink (filters.txt kept with dotfiles) the file it points to is replaced
     path = Path(os.path.realpath(path))
     with _atomic_writer(path) as f:
-        f.write(text)
+        f.buffer.write(data)
 
 
 def _normalize_excludes(value: Any) -> list[str] | None:

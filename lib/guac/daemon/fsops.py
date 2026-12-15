@@ -168,62 +168,82 @@ def _relative(path: str, top: str) -> str:
 
 def _write_filters(path: Path, text: str) -> None:
     """Write a filter file in place of the old one, only when its rules changed."""
-    try:
-        if path.read_text(encoding="utf-8") == text:
-            return
-    except OSError:
-        pass
-    config.write_text_atomic(path, text)
+    _write_bytes(path, text.encode("utf-8"))
 
 
 def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
-    """The filters file rclone syncs folder fid with: a compiled copy of its rules.
+    """Write the filters file rclone syncs folder fid with, and return it.
 
-    source is the user's file with those rules. When it can't be read, the sync doesn't start,
-    as when bisync read it itself. When its bytes aren't exactly the rules guacd read (a lone
-    CR, bytes that aren't UTF-8, an edit not read yet), rclone would read other rules from
-    them, so it gets the file itself.
+    It holds a compiled copy of the folder's rules, read from source, the user's file. When
+    source can't be read, the sync doesn't start, as when bisync read it itself. When its
+    bytes aren't exactly the rules guacd read (a lone CR, bytes that aren't UTF-8, an edit not
+    read yet), rclone would read other rules from them, so they're copied unchanged.
 
     bisync stores the md5 of its filters file at a resync and refuses any other file until the
-    next one. When the file whose md5 it stored last holds the same rules (the first time, that
-    is the source), the compiled copy selects the same paths, so its md5 is stored too: no
-    resync. Other rules keep the old md5, so bisync still refuses them without the resync guacd
-    plans for them. The md5 goes first: a crash before the file is written costs nothing."""
-    lf = source.read_bytes().replace(b"\r\n", b"\n")
-    if b"\r" in lf or lf != rules.encode():
-        return source
+    next one. That md5 is carried over when it still holds for what is written: the previous
+    version's md5 of source, if it is of these very bytes, or the compiled file's own, for the
+    same rules compiled anew. Anything else is left for bisync to refuse, unless guacd plans
+    the resync itself. The md5 goes first: a crash before the file is written costs nothing."""
+    data = source.read_bytes()
+    lf = data.replace(b"\r\n", b"\n")
+    exact = b"\r" not in lf and lf == rules.encode()
+    out = compiled_filters.compile_rules(rules).encode() if exact else data
     path = paths.rclone_filters_file(fid)
-    text = compiled_filters.compile_rules(rules)
-    last, held = _last_stored(path, source)
-    if held == filters.digest(rules):
-        _write_filters(_md5_file(path), filters.digest(text))
-    elif last == source:
-        # bisync resynced with the user's file since: the compiled file's md5 is out of date
-        _md5_file(path).unlink(missing_ok=True)
-    _write_filters(path, text)
+    if _stored_later(source, path):
+        if _stored_md5(source) == _md5(data):
+            # Rewritten even if equal: from now on the md5 stored last is this one
+            config.write_bytes_atomic(_md5_file(path), _md5(out).encode())
+        else:
+            # The previous version resynced other bytes since: this md5 is out of date
+            _md5_file(path).unlink(missing_ok=True)
+    elif exact and _compiled_rules(path) == filters.digest(rules):
+        _write_bytes(_md5_file(path), _md5(out).encode())
+    _write_bytes(path, out)
     return path
 
 
-def _last_stored(*files: Path) -> tuple[Path | None, str]:
-    """The file bisync stored an md5 for last, and its rules digest if that md5 is its own.
+def _stored_later(a: Path, b: Path) -> bool:
+    """Whether bisync stored a's md5 after b's, or only a's."""
+    try:
+        stored = _md5_file(a).stat().st_mtime_ns
+    except OSError:
+        return False
+    try:
+        return stored > _md5_file(b).stat().st_mtime_ns
+    except OSError:
+        return True
 
-    Only the latest counts: an older md5 of filters.txt can't vouch for rules a later resync
-    replaced, even if they're back."""
-    stored = []
-    for i, p in enumerate(files):
-        try:
-            when = _md5_file(p).stat().st_mtime_ns
-            stored.append((when, -i, p, _md5_file(p).read_text(), p.read_bytes()))
-        except OSError:
-            continue
-    if not stored:
-        return None, ""
-    _, _, last, md5, data = max(stored)
-    if md5 != hashlib.md5(data).hexdigest():
-        return last, ""
-    # As guacd reads a file: CRLF line ends are the same rules
-    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
-    return last, compiled_filters.rules_digest(text)
+
+def _compiled_rules(path: Path) -> str:
+    """The rules digest of the compiled file at path, if bisync's md5 is still of it."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    if _stored_md5(path) != _md5(data):
+        return ""
+    return compiled_filters.compiled_digest(data.decode("utf-8", "replace"))
+
+
+def _stored_md5(filters_file: Path) -> str:
+    try:
+        return _md5_file(filters_file).read_text()
+    except OSError:
+        return ""
+
+
+def _md5(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    """Write a file in place of the old one, only when it changed."""
+    try:
+        if path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    config.write_bytes_atomic(path, data)
 
 
 def _md5_file(filters_file: Path) -> Path:

@@ -122,7 +122,7 @@ def compile_rules(text: str) -> str:
     )
 
 
-def rules_digest(text: str) -> str:
-    """The digest of the user's rules a filters file holds: its own, unless compiled from them."""
+def compiled_digest(text: str) -> str:
+    """The digest of the user's rules that compiled text was made from; "" if it wasn't."""
     m = _HEADER_DIGEST.match(text)
-    return m[1] if m else digest(text)
+    return m[1] if m else ""

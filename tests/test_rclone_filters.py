@@ -148,7 +148,7 @@ class HandedToRclone(MockedJobs):
                 self.rc_mock.assert_not_called()
                 paths.filters_file().unlink(missing_ok=True)
 
-    async def test_bytes_rclone_reads_otherwise_go_to_rclone_as_they_are(self) -> None:
+    async def test_bytes_rclone_reads_otherwise_go_to_rclone_unchanged(self) -> None:
         for name, data in (
             ("a lone CR", b"- a.log\r- b.log\n"),
             ("a cut multi-byte character", b"- a\xe2\x82b\n- *.tmp\n"),
@@ -157,7 +157,8 @@ class HandedToRclone(MockedJobs):
                 paths.filters_file().write_bytes(data)
                 self.d._global_filters_changed()
                 params = await self.start()
-                self.assertEqual(params["filtersFile"], str(paths.filters_file()))
+                self.assertEqual(params["filtersFile"], str(self.compiled))
+                self.assertEqual(self.compiled.read_bytes(), data)
                 self.assertEqual(paths.filters_file().read_bytes(), data)
 
     async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
@@ -198,22 +199,18 @@ class HandedToRclone(MockedJobs):
                     self.md5_of_compiled(), hashlib.md5(text.encode()).hexdigest()
                 )
 
-    async def test_a_resync_with_filters_txt_itself_retires_the_compiled_md5(
+    async def test_other_rules_the_old_version_resynced_retire_the_compiled_md5(
         self,
     ) -> None:
         as_bisync_stored(paths.filters_file())
         await self.start()
         older(md5_file(self.compiled))
-        # The same text for guacd, other rules for rclone: it reads filters.txt and resyncs
-        lf = paths.filters_file().read_bytes()
-        paths.filters_file().write_bytes(lf.replace(b"- *.tmp\n", b"- *.tmp\r", 1))
-        self.d._global_filters_changed()
-        self.assertEqual((await self.start())["filtersFile"], str(paths.filters_file()))
+        # The previous version ran meanwhile and resynced other rules; then they were undone
+        original = paths.filters_file().read_bytes()
+        paths.filters_file().write_bytes(original + b"- *.log\n")
         as_bisync_stored(paths.filters_file())
-        # Back to what guacd compiles: the listings are from the other rules
-        paths.filters_file().write_bytes(lf)
-        self.d._global_filters_changed()
-        self.assertEqual((await self.start())["filtersFile"], str(self.compiled))
+        paths.filters_file().write_bytes(original)
+        await self.start()
         self.assertFalse(md5_file(self.compiled).exists(), "bisync refuses: a repair")
 
     async def test_an_older_md5_of_filters_txt_cant_outvote_a_newer_one(self) -> None:
@@ -324,6 +321,55 @@ class RealBisyncHandover(RecoverySandbox):
         await self.sync()
         self.assertFalse(self.f.run_resync)
         self.assertEqual(self.state()["state"], "synced")
+
+    async def edit_then_undo_before_guacd_reads_it(self, tmp: int, md: int) -> None:
+        """The previous version's md5 of filters.txt is still there; an edit is resynced, then
+        undone by hand, and a sync starts before guacd reads the file again."""
+        as_bisync_stored(paths.filters_file())
+        older(md5_file(paths.filters_file()))
+        original = paths.filters_file().read_text()
+        for i in range(tmp):
+            (self.local / f"x{i}.tmp").write_text(f"{i}\n")
+        for i in range(md):
+            (self.local / f"n{i}.md").write_text(f"{i}\n")
+        config.write_text_atomic(
+            paths.filters_file(), original.replace("- *.tmp\n", "")
+        )
+        self.d._global_filters_changed()
+        await self.sync()
+        self.assertTrue(self.f.run_resync)
+        config.write_text_atomic(paths.filters_file(), original)
+        (self.local / "c.md").write_text("c\n")
+        await self.sync()
+
+    async def test_an_edit_undone_unseen_is_never_an_ordinary_sync(self) -> None:
+        await self.edit_then_undo_before_guacd_reads_it(tmp=1, md=10)
+        self.assertFalse(
+            not self.f.run_resync and self.state()["state"] == "synced",
+            "an ordinary sync with rules other than its last resync's",
+        )
+        self.assertTrue((self.cloud / "x0.tmp").exists())
+        self.assertTrue((self.local / "x0.tmp").exists())
+
+    async def test_an_edit_undone_unseen_doesnt_stop_the_folder(self) -> None:
+        # Most files newly excluded: an ordinary sync would count them as deleted
+        await self.edit_then_undo_before_guacd_reads_it(tmp=6, md=0)
+        self.assertEqual(self.f.attention, "", "a repair, by itself")
+
+    async def test_a_lone_cr_put_back_is_refused(self) -> None:
+        base = paths.filters_file().read_bytes()
+        lf, cr = base + b"- a.log\n- b.log\n", base + b"- a.log\r- b.log\n"
+        for data in (lf, cr, lf, cr):
+            paths.filters_file().write_bytes(data)
+            self.d._global_filters_changed()
+            await self.sync()
+            first = (self.f.run_resync, self.state()["state"])
+            for _ in range(3):
+                if not self.f.resync_reason:
+                    break
+                await self.sync()
+            await self.sync()
+        self.assertNotEqual(first, (False, "synced"), "CR rules taken on LF listings")
 
 
 if __name__ == "__main__":

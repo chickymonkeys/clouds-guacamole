@@ -255,14 +255,13 @@ class SyncingMixin(DaemonCore):
         if f.excludes:
             await self.fs(_write_filters, filters_path, filters_text, timeout=5)
         f.run_filters_md5 = filters.digest(filters_text)
-        workdir = paths.ensure_private_dir(paths.bisync_dir(f.id))
         rclone_filters = await self.fs(
             _rclone_filters, f.id, filters_text, filters_path, timeout=5
         )
         params: dict[str, Any] = {
             "path1": providers.bisync_remote_spec(f.remote, rtype, f.path),
             "path2": link,
-            "workdir": str(workdir),
+            "workdir": str(paths.ensure_private_dir(paths.bisync_dir(f.id))),
             "filtersFile": str(rclone_filters),
             "createEmptySrcDirs": True,
             "compare": "size,modtime",
