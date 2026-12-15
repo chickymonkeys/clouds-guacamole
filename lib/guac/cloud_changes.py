@@ -3,21 +3,20 @@
 rclone offers no change feed (no rc command, no backend command), so this calls the providers'
 own change APIs with the remote's OAuth client and token from rclone.conf: on Dropbox a cursor
 for one folder and everything under it, on Drive a page token for the whole account. rclone.conf
-is only ever read: an access token that expired is refreshed in memory. No error raised here
-carries a token, a secret or anything the cloud answered, and nothing here logs.
+is only ever read, and only for the client and the refresh token: the access token used is
+this module's own, refreshed in memory once per lifetime. No error raised here carries a token,
+a secret or anything the cloud answered, and nothing here logs.
 """
 
 import configparser
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
 from typing import Any
 
 # For each socket operation, not the whole call: a refresh and then a call can take twice that.
@@ -39,10 +38,6 @@ _DRIVE_SCOPE = {
     "restrictToMyDrive": "false",
     "includeRemoved": "true",
 }
-# Go's time format, as rclone saves a token's expiry: up to 9 decimals, Z or an offset
-_EXPIRY_RE = re.compile(
-    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$"
-)
 _EARLY = 60.0  # an access token this close to expiring is refreshed first
 
 
@@ -61,7 +56,7 @@ class Account:
         self._refreshing = threading.Lock()
         self._sig: tuple[int, int] | None = None
         self._conf: dict[str, Any] | None = None
-        self._access = ""
+        self._access = ""  # never rclone's: refreshed here, kept for this sign-in
         self._expires = 0.0
 
     def supported(self) -> bool:
@@ -145,9 +140,12 @@ class Account:
         if sig == self._sig:
             return
         self._sig = sig
-        self._conf = _read_remote(self.conf_path, self.remote) if sig else None
-        self._access = self._conf["access"] if self._conf else ""
-        self._expires = self._conf["expires"] if self._conf else 0.0
+        old, self._conf = (
+            self._conf,
+            _read_remote(self.conf_path, self.remote) if sig else None,
+        )
+        if not (old and self._conf and old["ident"] == self._conf["ident"]):
+            self._access, self._expires = "", 0.0  # signed in anew, or not at all
 
 
 def _read_remote(path: str, remote: str) -> dict[str, Any] | None:
@@ -172,14 +170,11 @@ def _read_remote(path: str, remote: str) -> dict[str, Any] | None:
     refresh = token.get("refresh_token")
     if not (client_id and secret and isinstance(refresh, str) and refresh):
         return None
-    access = token.get("access_token")
     return {
         "type": kind,
         "client_id": client_id,
         "client_secret": secret,
         "refresh_token": refresh,
-        "access": access if isinstance(access, str) else "",
-        "expires": _expiry(token.get("expiry")),
         "ident": hashlib.sha256(f"{kind}\0{client_id}\0{refresh}".encode()).hexdigest()[
             :16
         ],
@@ -214,19 +209,6 @@ def _set_from_environment(remote: str, kind: str) -> bool:
     """rclone also takes a remote's options from the environment, unseen in rclone.conf."""
     prefixes = (f"RCLONE_CONFIG_{remote.upper()}_", f"RCLONE_{kind.upper()}_")
     return any(name.startswith(prefixes) for name in os.environ)
-
-
-def _expiry(text: Any) -> float:
-    """When an access token expires, from Go's time format; 0 (expired) if unreadable."""
-    m = _EXPIRY_RE.match(str(text or ""))
-    if not m:
-        return 0.0
-    fraction = f".{m[2][:6].ljust(6, '0')}" if m[2] else ""
-    zone = "+00:00" if m[3] == "Z" else m[3]
-    try:
-        return datetime.fromisoformat(m[1] + fraction + zone).timestamp()
-    except (ValueError, OverflowError):
-        return 0.0
 
 
 def _dropbox_since(bearer: str, cursor: str) -> str | None:

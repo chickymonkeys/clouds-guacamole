@@ -16,11 +16,10 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -29,25 +28,31 @@ from guac import cloud_changes
 from guac.cloud_changes import Account, CloudError
 
 ACCESS, REFRESH, SECRET = "ACCESS-sekrit", "REFRESH-sekrit", "CLIENT-sekrit"
-
-
-def go_time(t: float, offset_hours: int = 1) -> str:
-    """A time as rclone (Go) saves a token's expiry: nine decimals and the local offset."""
-    dt = datetime.fromtimestamp(t, timezone(timedelta(hours=offset_hours)))
-    zone = dt.strftime("%z")
-    return f"{dt:%Y-%m-%dT%H:%M:%S}.123456789{zone[:3]}:{zone[3:]}"
+OWN = "OWN-sekrit"  # the access token guacd refreshes for itself; ACCESS is rclone's
 
 
 class Cloud:
-    """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status or an error."""
+    """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status or an error.
+    A token refresh is answered on its own (OWN, unless refresh_answers says otherwise) and
+    kept apart, in refreshes."""
 
     def __init__(self, *answers: object):
         self.answers = list(answers)
         self.requests: list[urllib.request.Request] = []
+        self.refreshes: list[urllib.request.Request] = []
+        self.refresh_answers: list[object] = []
 
     def __call__(self, req: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
-        self.requests.append(req)
-        answer = self.answers.pop(0)
+        if req.full_url in cloud_changes._TOKEN_URLS.values():
+            self.refreshes.append(req)
+            answer = (
+                self.refresh_answers.pop(0)
+                if self.refresh_answers
+                else {"access_token": OWN, "expires_in": 3600}
+            )
+        else:
+            self.requests.append(req)
+            answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
             raise answer
         if isinstance(answer, int):
@@ -81,14 +86,13 @@ class Base(unittest.TestCase):
             if name.startswith("RCLONE_"):
                 del os.environ[name]
 
-    def write(
-        self, kind: str, expiry: float | None = None, extra: str = "", **token: str
-    ) -> Account:
+    def write(self, kind: str, extra: str = "", **token: str) -> Account:
+        """A remote as rclone saves it, its own access token still valid for hours."""
         tok = {
             "access_token": ACCESS,
             "token_type": "Bearer",
             "refresh_token": REFRESH,
-            "expiry": go_time(time.time() + 3000 if expiry is None else expiry),
+            "expiry": "2099-01-01T00:00:00.123456789+01:00",
             **token,
         }
         self.conf.write_text(
@@ -117,7 +121,7 @@ class Dropbox(Base):
             req.full_url,
             "https://api.dropboxapi.com/2/files/list_folder/get_latest_cursor",
         )
-        self.assertEqual(req.get_header("Authorization"), f"Bearer {ACCESS}")
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
         self.assertEqual(
             cloud.json(0),
             {
@@ -177,17 +181,18 @@ class Dropbox(Base):
         cloud = self.answers(
             {"cursor": "C1"},
             401,
-            {"access_token": "NEW", "expires_in": 14400},
             {"entries": [], "cursor": "C2", "has_more": False},
         )
+        cloud.refresh_answers = [
+            {"access_token": "FIRST", "expires_in": 14400},
+            {"access_token": "NEW", "expires_in": 14400},
+        ]
         cursor = acct.take("")
         with self.assertRaises(CloudError):
             acct.probe(cursor)
         self.assertIsNotNone(acct.probe(cursor))
-        self.assertEqual(
-            cloud.requests[2].full_url, "https://api.dropboxapi.com/oauth2/token"
-        )
-        self.assertEqual(cloud.requests[3].get_header("Authorization"), "Bearer NEW")
+        self.assertEqual(len(cloud.refreshes), 2)
+        self.assertEqual(cloud.requests[2].get_header("Authorization"), "Bearer NEW")
 
 
 class Drive(Base):
@@ -226,7 +231,7 @@ class Drive(Base):
         self.assertIsNone(acct.probe(token), "anything anywhere in the account")
         for req in cloud.requests:
             self.assertEqual(req.get_method(), "GET")
-            self.assertEqual(req.get_header("Authorization"), f"Bearer {ACCESS}")
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
 
     def test_an_empty_page_with_more_to_come_cannot_tell(self) -> None:
         acct = self.write("drive")
@@ -237,39 +242,42 @@ class Drive(Base):
 
 
 class Tokens(Base):
-    def test_an_expired_token_is_refreshed_in_memory_only(self) -> None:
+    def test_its_own_token_refreshed_in_memory_once_per_lifetime(self) -> None:
         for kind, url in (
             ("drive", "https://oauth2.googleapis.com/token"),
             ("dropbox", "https://api.dropboxapi.com/oauth2/token"),
         ):
             with self.subTest(kind=kind):
-                acct = self.write(kind, expiry=time.time() - 10)
+                acct = self.write(kind)
                 before = self.conf.read_bytes(), self.conf.stat().st_mtime_ns
                 cursor = {"startPageToken": "1"} if kind == "drive" else {"cursor": "1"}
-                cloud = self.answers(
-                    {"access_token": "FRESH", "expires_in": 3600}, cursor, cursor
-                )
+                cloud = self.answers(cursor, cursor, cursor)
                 acct.take("")
                 acct.take("")
-                self.assertEqual(cloud.requests[0].full_url, url)
                 self.assertEqual(
-                    dict(urllib.parse.parse_qsl(cloud.body(0).decode())),
+                    len(cloud.refreshes), 1, "rclone's token is never used"
+                )
+                self.assertEqual(cloud.refreshes[0].full_url, url)
+                self.assertEqual(
+                    dict(urllib.parse.parse_qsl(cast(bytes, cloud.refreshes[0].data))),
                     {
-                        "grant_type": "refresh_token",
-                        "refresh_token": REFRESH,
-                        "client_id": "cid",
-                        "client_secret": SECRET,
+                        b"grant_type": b"refresh_token",
+                        b"refresh_token": REFRESH.encode(),
+                        b"client_id": b"cid",
+                        b"client_secret": SECRET.encode(),
                     },
                 )
-                self.assertEqual(len(cloud.requests), 3, "refreshed once")
-                for req in cloud.requests[1:]:
-                    self.assertEqual(req.get_header("Authorization"), "Bearer FRESH")
+                for req in cloud.requests:
+                    self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
+                with patch("time.time", Mock(return_value=time.time() + 3600)):
+                    acct.take("")
+                self.assertEqual(len(cloud.refreshes), 2, "its lifetime is over")
                 self.assertEqual(
                     (self.conf.read_bytes(), self.conf.stat().st_mtime_ns), before
                 )
 
     def test_a_refresh_under_way_holds_up_no_one_asking_about_the_remote(self) -> None:
-        acct = self.write("drive", expiry=time.time() - 10)
+        acct = self.write("drive")
         asked, gate = threading.Event(), threading.Event()
         self.addCleanup(gate.set)
 
@@ -290,37 +298,22 @@ class Tokens(Base):
             gate.set()
             worker.join(5)
 
-    def test_go_expiry_times(self) -> None:
-        now = time.time()
-        for text, expected in (
-            (go_time(now + 600), now + 600),
-            (go_time(now + 600, -5), now + 600),
-            (
-                datetime.fromtimestamp(now + 600, timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                ),
-                now + 600,
-            ),
-            ("0001-01-01T00:00:00Z", 0),
-            ("soon", 0),
-            (None, 0),
-        ):
-            with self.subTest(text=text):
-                self.assertAlmostEqual(
-                    max(cloud_changes._expiry(text), 0), expected, delta=1
-                )
-
-    def test_rclone_conf_is_read_again_when_rclone_saves_a_token(self) -> None:
-        acct = self.write("dropbox", expiry=time.time() - 10)
-        cloud = self.answers({"cursor": "1"})
-        self.assertTrue(acct.supported())
+    def test_rclone_saving_its_token_keeps_ours_but_a_new_sign_in_does_not(
+        self,
+    ) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers({"cursor": "1"}, {"cursor": "2"}, {"cursor": "3"})
+        acct.take("")
         time.sleep(0.01)
         self.write("dropbox", access_token="SAVED-BY-RCLONE")
         acct.take("")
-        self.assertEqual(len(cloud.requests), 1, "no refresh of its own")
-        self.assertEqual(
-            cloud.requests[0].get_header("Authorization"), "Bearer SAVED-BY-RCLONE"
-        )
+        self.assertEqual(len(cloud.refreshes), 1)
+        time.sleep(0.01)
+        self.write("dropbox", refresh_token="signed in again")
+        acct.take("")
+        self.assertEqual(len(cloud.refreshes), 2)
+        for req in cloud.requests:
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
 
     def test_a_cursor_of_another_sign_in_says_nothing(self) -> None:
         acct = self.write("dropbox")
@@ -333,13 +326,13 @@ class Tokens(Base):
         self.assertEqual(len(cloud.requests), 1)
 
     def test_no_secret_in_any_error(self) -> None:
-        acct = self.write("drive", expiry=time.time() - 10)
+        acct = self.write("drive")
         failures: list[object] = [
             401,
             urllib.error.URLError(OSError(f"refused {ACCESS}")),
             {"no": "token"},
         ]
-        self.answers(*failures)
+        self.answers().refresh_answers = list(failures)
         for _ in failures:
             with self.assertRaises(CloudError) as caught:
                 acct.take("")
@@ -391,7 +384,7 @@ class Supported(Base):
                 "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nabcdef==\n"
             )
             self.assertFalse(Account(str(self.conf), "Box").supported())
-        self.assertEqual(cloud.requests, [])
+        self.assertEqual(cloud.requests + cloud.refreshes, [])
 
     def test_an_unsupported_remote_is_never_asked(self) -> None:
         acct = self.write("drive", extra="team_drive = 0AbC\n")
@@ -400,7 +393,7 @@ class Supported(Base):
             acct.take("")
         with self.assertRaises(CloudError):
             acct.probe("x:1")
-        self.assertEqual(cloud.requests, [])
+        self.assertEqual(cloud.requests + cloud.refreshes, [])
 
 
 if __name__ == "__main__":
