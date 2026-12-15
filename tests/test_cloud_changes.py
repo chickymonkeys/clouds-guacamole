@@ -409,13 +409,6 @@ class DriveFolder(Base):
             self.assertEqual(req.get_method(), "GET")
             self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
 
-    def test_not_asked_of_dropbox(self) -> None:
-        acct = self.write("dropbox")
-        cloud = self.answers()
-        with self.assertRaises(CloudError):
-            acct.folder_ids("F", lambda: False)
-        self.assertEqual(cloud.requests, [])
-
 
 class Tokens(Base):
     def test_its_own_token_refreshed_in_memory_once_per_lifetime(self) -> None:

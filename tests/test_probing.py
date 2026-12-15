@@ -709,7 +709,7 @@ class DriveIds(Probing):
             gate.wait(10)  # deaf to give_up: guacd stops waiting all the same
             return IDS
 
-        for listing, said in ((fails, "HTTP 500"), (hangs, "no answer in time")):
+        for listing, said in ((fails, "HTTP 500"), (hangs, "no answer in 0 s")):
             with (
                 self.subTest(said=said),
                 patch("guac.daemon.probing.LIST_TIMEOUT", 0.2),

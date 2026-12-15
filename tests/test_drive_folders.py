@@ -9,7 +9,6 @@ import unittest
 import urllib.parse
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -196,14 +195,6 @@ class Listing(unittest.TestCase):
                 ask = Ask(*answers)
                 self.assertIsNone(listed(ask, path, never))
                 self.assertEqual(ask.answers, [], "asked all it was meant to")
-
-    def test_too_many_items(self) -> None:
-        top = {"files": [item("f", FOLDER)]}
-        with patch.object(drive_folders, "MAX_IDS", 3):
-            two = Ask(top, {"files": [item("a"), item("b")]})
-            self.assertIsNotNone(listed(two, "f", never))
-            three = Ask(top, {"files": [item("a"), item("b"), item("c")]})
-            self.assertIsNone(listed(three, "f", never))
 
     def test_anything_odd_or_given_up_means_it_cannot_tell(self) -> None:
         top = {"files": [item("f", FOLDER)]}

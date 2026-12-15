@@ -201,16 +201,14 @@ class ProbingMixin(DaemonCore):
                     "sync %s: could not list its items in Drive (%s); its next check "
                     "runs if anything in the Drive changed",
                     f.id,
-                    _reason(e),
+                    _reason(e, LIST_TIMEOUT),
                 )
             return None
         log.debug(
             "sync %s: Drive items listed in %.1f s: %s",
             f.id,
             time.monotonic() - started,
-            len(ids.inside)
-            if ids
-            else "of no use (shortcut, name not unique, too many)",
+            len(ids.inside) if ids else "of no use (shortcut, name not unique)",
         )
         return ids
 
@@ -279,9 +277,9 @@ class ProbingMixin(DaemonCore):
         slots: AbstractContextManager[Any] | None = None,
     ) -> Any:
         """A call to the cloud on a thread of its own, given up on after CLOUD_TIMEOUT unless
-        timeout says otherwise, two at a time unless slots does. Not in fs_pool, whose timeouts mean a folder is missing, nor in any pool:
-        Python waits for a pool's threads before it exits, and a call that hangs (DNS ignores
-        timeouts) would hold up guacd's."""
+        timeout says otherwise, two at a time unless slots does. Not in fs_pool, whose
+        timeouts mean a folder is missing, nor in any pool: Python waits for a pool's threads
+        before it exits, and a call that hangs (DNS ignores timeouts) would hold up guacd's."""
         loop = asyncio.get_running_loop()
         answer: asyncio.Future[Any] = loop.create_future()
 
@@ -307,13 +305,16 @@ class ProbingMixin(DaemonCore):
                 pass  # the loop is closed: guacd is exiting
 
         threading.Thread(target=run, name="cloud", daemon=True).start()
-        return await asyncio.wait_for(answer, timeout or CLOUD_TIMEOUT)
+        return await asyncio.wait_for(
+            answer, CLOUD_TIMEOUT if timeout is None else timeout
+        )
 
 
-def _reason(e: BaseException) -> str:
-    """Safe to log: cloud_changes errors carry no secrets, anything else only its kind."""
+def _reason(e: BaseException, timeout: float | None = None) -> str:
+    """Safe to log: cloud_changes errors carry no secrets, anything else only its kind. A
+    call given up on says after how long: CLOUD_TIMEOUT unless timeout says otherwise."""
     if isinstance(e, cloud_changes.CloudError):
         return str(e)
     if isinstance(e, asyncio.TimeoutError):
-        return "no answer in time"
+        return f"no answer in {CLOUD_TIMEOUT if timeout is None else timeout:.0f} s"
     return type(e).__name__

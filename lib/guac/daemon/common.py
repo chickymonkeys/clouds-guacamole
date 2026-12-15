@@ -9,11 +9,13 @@ import os
 import re
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import util
-from ..drive_folders import FolderIds
 from ..rc import RcClient, RcError
+
+if TYPE_CHECKING:
+    from ..drive_folders import FolderIds
 
 log = logging.getLogger("guac")
 
@@ -133,7 +135,7 @@ class Cursor:
     value: str  # empty: it couldn't be read
     at: float  # time.monotonic(), as watched_since and modify_since it is compared with
     # On Drive, the folder's items listed after value was read: only their changes count
-    ids: FolderIds | None = None
+    ids: "FolderIds | None" = None
 
 
 @dataclass

@@ -103,10 +103,7 @@ class Account:
         self, path: str, give_up: Callable[[], bool]
     ) -> drive_folders.FolderIds | None:
         """The Drive folder at path listed, for probe: drive_folders.listed."""
-        kind, ask, _ = self._session()
-        if kind != "drive":
-            raise CloudError("not a Drive")
-        return drive_folders.listed(ask, path, give_up)
+        return drive_folders.listed(self._session()[1], path, give_up)
 
     def _session(self) -> tuple[str, Ask, str]:
         """The remote's type, how to ask it, and who it signs in as."""

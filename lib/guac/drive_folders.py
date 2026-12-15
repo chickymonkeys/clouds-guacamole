@@ -36,11 +36,9 @@ _FEED_SCOPE = {
 }
 _FOLDER = "application/vnd.google-apps.folder"
 _SHORTCUT = "application/vnd.google-apps.shortcut"
-MAX_IDS = 200_000  # a folder with more items keeps the account-wide rule
 _GROUP = 50  # folders listed in one question, as rclone's --fast-list asks
-_CHANGE_PAGES = (
-    10  # of 1000 changes: more since a cursor count as a change to the folder
-)
+# Pages of 1000 changes: more since a cursor count as a change to the folder
+_CHANGE_PAGES = 10
 
 
 @dataclass(frozen=True)
@@ -61,8 +59,8 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     IDs would not tell its changes apart: My Drive itself, a path rclone may resolve otherwise
     (a name not unique, a shortcut), a shortcut inside (rclone follows it, and its target's
     changes carry the target's ID), an item listed only with its resource key, as rclone
-    lists those, or too many items. give_up() is asked before each page: True ends it with
-    CloudError."""
+    lists those. give_up() is asked before each page: True ends it with CloudError, and so
+    bounds the listing's size: no count does."""
     above: dict[str, tuple[str, frozenset[str]]] = {}
     names: set[tuple[str, str]] = set()
     parent = "root"
@@ -109,8 +107,6 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             inside.add(item["id"])
             if item.get("mimeType") == _FOLDER:
                 todo.append(item["id"])
-        if len(inside) > MAX_IDS:
-            return None
     return FolderIds(frozenset(inside), above, frozenset(names))
 
 
