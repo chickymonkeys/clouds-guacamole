@@ -283,6 +283,8 @@ python3 tests/test_offline.py  # working offline and coming back
 python3 tests/test_real_bisync.py  # real local bisync jobs: files saved mid-upload, stopped syncs, a lost connection
 python3 tests/test_widget.py  # the widget off-screen: recovery controls, the bar icon, one shared connection
 python3 tests/test_bisync.py  # what guacd reads from bisync's output and listings
+python3 tests/test_compiled_filters.py  # the merged rules rclone gets select what the user's rules select (real rclone lsf)
+python3 tests/test_rclone_filters.py  # the compiled rules handed to bisync, and its md5 for them without a resync
 python3 tests/test_sync_failure.py  # what a failed sync means, from its error and output
 python3 tests/test_idle.py  # the work skipped while nothing changes
 python3 tests/test_ipc.py  # runtime ownership, daemon authentication, credential non-delivery and widget reconnects

@@ -25,7 +25,7 @@ from .common import (
     _stats_speed,
 )
 from .core import DaemonCore
-from .fsops import _ensure_link, _write_filters
+from .fsops import _ensure_link, _rclone_filters, _write_if_changed
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -219,14 +219,21 @@ class SyncingMixin(DaemonCore):
             try:
                 started = await self._start_sync(f)
             except Exception as e:
-                log.exception("could not start sync of %s", f.id)
                 # Shown on the folder, and retried soon: most causes are passing
-                if isinstance(e, OSError):
-                    f.error = f"Can't use {e.filename or f.local}: {e.strerror or e}"
-                elif isinstance(e, asyncio.TimeoutError):
-                    f.error = f"{f.local} did not respond"
+                if isinstance(e, (asyncio.TimeoutError, OSError)):
+                    # Before OSError: since Python 3.11 a timeout is one
+                    error = (
+                        f"{f.local} did not respond"
+                        if isinstance(e, asyncio.TimeoutError)
+                        else f"Can't use {e.filename or f.local}: {e.strerror or e}"
+                    )
+                    # One line, once: a missing filters.txt is retried until it's back
+                    if error != f.error:
+                        log.warning("could not start sync of %s: %s", f.id, error)
                 else:
-                    f.error = f"Could not start the sync: {util.clean_error(str(e)) or type(e).__name__}"
+                    log.exception("could not start sync of %s", f.id)
+                    error = f"Could not start the sync: {util.clean_error(str(e)) or type(e).__name__}"
+                f.error = error
                 f.error_kind = "other"
                 f.retry_at = now + 15
                 self.mark()
@@ -253,13 +260,18 @@ class SyncingMixin(DaemonCore):
         link = await self.fs(_ensure_link, f.id, f.local, timeout=5)
         filters_path, filters_text = self._filters_of(f)
         if f.excludes:
-            await self.fs(_write_filters, filters_path, filters_text, timeout=5)
+            await self.fs(
+                _write_if_changed, filters_path, filters_text.encode(), timeout=5
+            )
         f.run_filters_md5 = filters.digest(filters_text)
+        rclone_filters = await self.fs(
+            _rclone_filters, f.id, filters_text, filters_path, timeout=5
+        )
         params: dict[str, Any] = {
             "path1": providers.bisync_remote_spec(f.remote, rtype, f.path),
             "path2": link,
             "workdir": str(paths.ensure_private_dir(paths.bisync_dir(f.id))),
-            "filtersFile": str(filters_path),
+            "filtersFile": str(rclone_filters),
             "createEmptySrcDirs": True,
             "compare": "size,modtime",
             # Conflicts never lose data: the newer file wins, the other is kept as name.conflictN
@@ -459,9 +471,11 @@ class SyncingMixin(DaemonCore):
                 f" [{len(conflicts)} conflict(s)]" if conflicts else "",
             )
         else:
+            # A bad rule is in the user's file, not in the copy bisync names
+            named = (str(paths.rclone_filters_file(f.id)), str(self._filters_of(f)[0]))
             d = sync_failure.diagnose(
-                err,
-                text,
+                err.replace(*named),
+                text.replace(*named),
                 sync_failure.Run(
                     remote=f.remote,
                     path=f.path,

@@ -114,6 +114,11 @@ def bisync_dir(folder_id: str) -> Path:
     return state_dir() / "bisync" / folder_id
 
 
+def rclone_filters_file(folder_id: str) -> Path:
+    """A folder's filter rules as rclone syncs with them (compiled_filters), and its .md5."""
+    return bisync_dir(folder_id) / "filters.txt"
+
+
 def link_dir() -> Path:
     """Short symlinks to local folders: bisync names its state files after both paths, and a
     long local path would push those names past the 255-byte filename limit."""

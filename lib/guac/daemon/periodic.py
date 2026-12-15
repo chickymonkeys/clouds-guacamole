@@ -300,7 +300,7 @@ class PeriodicMixin(DaemonCore):
         self._persist_all_folders()
 
     def _filters_of(self, f: Folder) -> tuple[Path, str]:
-        """The filter file f syncs with and the rules in it: its own list, else filters.txt."""
+        """The file with f's rules and the rules in it: its own list, else filters.txt."""
         if f.excludes:
             return paths.folder_filters_file(f.id), filters.override_text(f.excludes)
         return paths.filters_file(), self._global_filters
