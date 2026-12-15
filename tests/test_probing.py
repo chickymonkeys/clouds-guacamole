@@ -8,6 +8,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -547,6 +548,58 @@ class CloudCalls(MockedJobs):
             self.fail("guacd waited for the hung call before exiting")
         self.assertEqual(out.stdout.strip(), "gave up", out.stderr)
         self.assertLess(time.monotonic() - started, 10)
+
+
+class GuacsOwnDrive(MockedJobs):
+    @unittest.skipUnless(
+        shutil.which("rclone") and shutil.which("unshare"), "needs rclone and unshare"
+    )
+    async def test_a_drive_guac_adds_can_skip_checks(self) -> None:
+        """The remote as guac asks rclone to save it (config/create), saved by rclone
+        itself with no network (unshare -rn)."""
+        created: dict[str, Any] = {}
+
+        async def rc(method: str, params: dict, **kw: object) -> dict:
+            if method == "config/create":
+                created.update(params)
+            return {}
+
+        self.d.rc = AsyncMock(side_effect=rc)
+        self.d.engine_state = "running"
+        token = '{"access_token":"a","token_type":"Bearer","refresh_token":"r"}'
+        self.d._authorize = AsyncMock(return_value=token)
+        self.d.load_remotes = AsyncMock()
+        self.d.reconcile_drive = AsyncMock()
+        await self.d.cmd_add_oauth(
+            {
+                "provider": "drive",
+                "name": "Gd",
+                "client_id": "123-abc.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-abcdefghijklmnop",
+                "stream": False,
+            }
+        )
+        await asyncio.gather(*self.d._tasks)
+        conf = self.root / "guac-made.conf"
+        args = [f"{k}={v}" for k, v in created["parameters"].items()]
+
+        def save() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["unshare", "-rn", "rclone", "config", "create", "Gd", "drive", *args]
+                + ["--non-interactive", "--obscure"],
+                env={**os.environ, "RCLONE_CONFIG": str(conf)},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+
+        saved = await asyncio.to_thread(save)
+        if saved.returncode != 0 and "unshare" in saved.stderr:
+            self.skipTest("unshare is not allowed here")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertIn("scope = drive\n", conf.read_text())
+        self.assertTrue(cloud_changes.Account(str(conf), "Gd").supported())
 
 
 class Secrets(Probing):

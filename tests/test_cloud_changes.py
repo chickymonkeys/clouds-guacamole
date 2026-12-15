@@ -413,6 +413,15 @@ class Supported(Base):
         ):
             with self.subTest(extra=extra):
                 self.assertFalse(self.write("drive", extra=extra).supported())
+        self.assertTrue(self.write("drive", extra="scope = drive\n").supported())
+        for kind, scope in (
+            ("drive", "drive.readonly"),
+            ("drive", "drive,drive.appdata"),
+            ("dropbox", "drive"),
+        ):
+            with self.subTest(kind=kind, scope=scope):
+                extra = f"scope = {scope}\n"
+                self.assertFalse(self.write(kind, extra=extra).supported())
         for kind in ("local", "crypt", "alias", "onedrive", "s3"):
             with self.subTest(kind=kind):
                 self.assertFalse(self.write(kind).supported())

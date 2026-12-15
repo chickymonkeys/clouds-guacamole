@@ -24,9 +24,11 @@ from typing import Any
 # For each socket operation, not the whole call: a refresh and then a call can take twice that.
 # guacd's own wait (probing.CLOUD_TIMEOUT) bounds the whole; this frees the thread soon after
 HTTP_TIMEOUT = 8.0
-# A remote with any other option (team_drive, root_folder_id, scope, root namespace, ...) may
-# see the cloud differently from the one feed asked here: it keeps its timed full checks
+# A remote with any other option (team_drive, root_folder_id, another scope, root namespace,
+# ...) may see the cloud differently from the one feed asked here: it keeps its timed full
+# checks. scope = drive is rclone's default, and what guac writes for every Drive it adds
 _PLAIN_KEYS = {"type", "client_id", "client_secret", "token"}
+_PLAIN_VALUES = {("drive", "scope"): "drive"}
 _TOKEN_URLS = {
     "drive": "https://oauth2.googleapis.com/token",
     "dropbox": "https://api.dropboxapi.com/oauth2/token",
@@ -174,7 +176,10 @@ def _read_remote(path: str, remote: str) -> dict[str, Any] | None:
         return None  # also an encrypted rclone.conf, which has no sections
     kind = section.get("type", "")
     if (
-        set(section) - _PLAIN_KEYS
+        any(
+            k not in _PLAIN_KEYS and _PLAIN_VALUES.get((kind, k)) != v
+            for k, v in section.items()
+        )
         or kind not in _TOKEN_URLS
         or _set_from_environment(remote, kind)
         or not isinstance(token, dict)
