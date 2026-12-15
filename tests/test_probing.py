@@ -291,6 +291,20 @@ class Skipping(Probing):
         await self.passes()
         self.assertEqual(self.feed.calls[-2:], ["bisync a", "bisync a"])
 
+    async def test_an_rclone_conf_it_cannot_read_stops_no_check(self) -> None:
+        del self.d._cloud_account  # the real one
+        self.d.remotes["Cloud"]["type"] = "dropbox"
+        self.d.rclone_config_path = str(self.root / "rclone.conf")
+        broken = patch.object(
+            cloud_changes.Account, "supported", side_effect=RecursionError("deep")
+        )
+        with broken, self.assertLogs("guac", "INFO") as logs:
+            for _ in range(2):
+                self.assertTrue(await self.check())
+        told = [line for line in logs.output if "can't be read" in line]
+        self.assertEqual(len(told), 1)
+        self.assertIn("RecursionError", told[0])
+
     async def test_a_sync_asked_for_never_skips(self) -> None:
         await self.assert_skipped()
         await self.d.cmd_sync_now({"id": "a"})
@@ -548,22 +562,6 @@ class Scheduler(Probing):
 
 
 class CloudCalls(MockedJobs):
-    async def test_an_rclone_conf_it_cannot_read_stops_no_sync(self) -> None:
-        self.d.remotes["Cloud"]["type"] = "dropbox"
-        self.d.rclone_config_path = str(self.root / "rclone.conf")
-        self.d.engine_state = "running"
-        broken = patch.object(
-            cloud_changes.Account, "supported", side_effect=RecursionError("deep")
-        )
-        with broken, self.assertLogs("guac", "INFO") as logs:
-            for _ in range(2):
-                self.f.job_id, self.f.next_due = 0, 0
-                await self.d._start_due_folders()
-                self.assertTrue(self.f.job_id, "the sync started")
-        told = [line for line in logs.output if "can't be read" in line]
-        self.assertEqual(len(told), 1)
-        self.assertIn("RecursionError", told[0])
-
     def test_a_cloud_call_gives_up_before_guacd_stops_waiting(self) -> None:
         self.assertLess(cloud_changes.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
 

@@ -212,8 +212,8 @@ class SyncingMixin(DaemonCore):
                 break
             if not self._folder_due(f, now) or f.remote not in self.remotes:
                 continue
-            if self._ask_cloud_first(f, now):
-                if f.asking_cloud == "cursor":
+            if kind := self._ask_cloud_first(f, now):
+                if kind == "cursor":
                     running.append(f)
                 continue
             try:
