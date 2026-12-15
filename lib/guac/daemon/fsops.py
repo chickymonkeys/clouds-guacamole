@@ -194,14 +194,18 @@ def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
         return source
     path = paths.rclone_filters_file(fid)
     text = compiled_filters.compile_rules(rules)
-    if _rules_last_stored(path, source) == filters.digest(rules):
+    last, held = _last_stored(path, source)
+    if held == filters.digest(rules):
         _write_filters(_md5_file(path), filters.digest(text))
+    elif last == source:
+        # bisync resynced with the user's file since: the compiled file's md5 is out of date
+        _md5_file(path).unlink(missing_ok=True)
     _write_filters(path, text)
     return path
 
 
-def _rules_last_stored(*files: Path) -> str:
-    """The rules digest of the file bisync stored an md5 for last, if that md5 is still its own.
+def _last_stored(*files: Path) -> tuple[Path | None, str]:
+    """The file bisync stored an md5 for last, and its rules digest if that md5 is its own.
 
     Only the latest counts: an older md5 of filters.txt can't vouch for rules a later resync
     replaced, even if they're back."""
@@ -209,17 +213,17 @@ def _rules_last_stored(*files: Path) -> str:
     for i, p in enumerate(files):
         try:
             when = _md5_file(p).stat().st_mtime_ns
-            stored.append((when, -i, _md5_file(p).read_text(), p.read_bytes()))
+            stored.append((when, -i, p, _md5_file(p).read_text(), p.read_bytes()))
         except OSError:
             continue
     if not stored:
-        return ""
-    _, _, md5, data = max(stored)
+        return None, ""
+    _, _, last, md5, data = max(stored)
     if md5 != hashlib.md5(data).hexdigest():
-        return ""
+        return last, ""
     # As guacd reads a file: CRLF line ends are the same rules
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
-    return compiled_filters.rules_digest(text)
+    return last, compiled_filters.rules_digest(text)
 
 
 def _md5_file(filters_file: Path) -> Path:

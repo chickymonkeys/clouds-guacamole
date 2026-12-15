@@ -198,6 +198,24 @@ class HandedToRclone(MockedJobs):
                     self.md5_of_compiled(), hashlib.md5(text.encode()).hexdigest()
                 )
 
+    async def test_a_resync_with_filters_txt_itself_retires_the_compiled_md5(
+        self,
+    ) -> None:
+        as_bisync_stored(paths.filters_file())
+        await self.start()
+        older(md5_file(self.compiled))
+        # The same text for guacd, other rules for rclone: it reads filters.txt and resyncs
+        lf = paths.filters_file().read_bytes()
+        paths.filters_file().write_bytes(lf.replace(b"- *.tmp\n", b"- *.tmp\r", 1))
+        self.d._global_filters_changed()
+        self.assertEqual((await self.start())["filtersFile"], str(paths.filters_file()))
+        as_bisync_stored(paths.filters_file())
+        # Back to what guacd compiles: the listings are from the other rules
+        paths.filters_file().write_bytes(lf)
+        self.d._global_filters_changed()
+        self.assertEqual((await self.start())["filtersFile"], str(self.compiled))
+        self.assertFalse(md5_file(self.compiled).exists(), "bisync refuses: a repair")
+
     async def test_an_older_md5_of_filters_txt_cant_outvote_a_newer_one(self) -> None:
         # From before the update, while a resync since stored other rules' md5 and failed
         as_bisync_stored(paths.filters_file())
