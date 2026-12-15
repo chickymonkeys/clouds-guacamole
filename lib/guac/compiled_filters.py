@@ -8,9 +8,12 @@ guacd's own Matcher all read it unchanged. Only rclone gets this compiled copy.
 Why it matches exactly the same paths (rclone v1.76.0, fs/filter/glob.go, rules.go, filter.go):
 
 - rclone reads a filters file line by line (split at \\n, one trailing \\r dropped, then
-  trimmed). Blank lines and lines starting with # or ; are skipped. `!` clears the rules,
-  `- glob` and `+ glob` add one, and any other line is an error. Lines are read the same way
-  here. A line not understood is copied as it is and ends the run of excludes.
+  trimmed of any Unicode space). Blank lines and lines starting with # or ; are skipped. `!`
+  clears the rules, `- glob` and `+ glob` add one, and any other line is an error. Here only
+  spaces and tabs are trimmed, so a line is taken for a comment, a blank or an exclude only
+  where rclone reads it the same way. Any other line is copied as it is and ends the run of
+  excludes: this can merge less than rclone would allow, never differently. (guacd compiles
+  only text that is exactly the file's bytes; see daemon/fsops.py _rclone_filters.)
 - The first matching rule decides. Inside a run of `-` rules any match excludes, so the order
   inside the run doesn't matter. Members can be regrouped, as long as no other kind of line
   between them is crossed.
