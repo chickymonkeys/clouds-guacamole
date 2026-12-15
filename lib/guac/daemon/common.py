@@ -130,7 +130,7 @@ class Cursor:
     """Where a cloud's change feed stood (cloud_changes), and when it was read."""
 
     value: str  # empty: it couldn't be read
-    at: float  # time.monotonic(): only ever compared with watched_since
+    at: float  # time.monotonic(), as watched_since and modify_since it is compared with
 
 
 @dataclass
