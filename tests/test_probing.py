@@ -104,7 +104,7 @@ class Probing(MockedJobs):
     async def ready(self, f: Folder) -> None:
         """f fully watched, after a full sync that succeeded: its next check may be left out."""
         await self.watched(f)
-        f.next_due = 0
+        f.next_due, f.asked_for = 0, True  # as if asked for: no Drive listing first
         self.d._forget_cursor(f)
         await self.passes()
         self.assertTrue(f.job_id, "the sync started")
