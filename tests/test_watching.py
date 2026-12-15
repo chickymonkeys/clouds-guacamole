@@ -27,6 +27,7 @@ from guac.inotify import (
     IN_DELETE_SELF,
     IN_IGNORED,
     IN_ISDIR,
+    IN_MODIFY,
     IN_MOVE_SELF,
     IN_Q_OVERFLOW,
     IN_UNMOUNT,
@@ -92,6 +93,16 @@ class FullyWatched(MockedJobs):
                 self.assertTrue(self.f.watching)
                 self.assertFalse(self.f.watch_complete)
                 self.assertEqual(self.f.watched_since, 0)
+
+    def test_the_kernel_tells_of_a_write_before_the_file_is_closed(self) -> None:
+        ino = Inotify()
+        self.addCleanup(ino.close)
+        ino.add_watch(str(self.local))
+        with open(self.local / "app.log", "w") as fh:
+            ino.read()
+            fh.write("a line\n")
+            fh.flush()
+            self.assertIn(IN_MODIFY, [e.mask & IN_MODIFY for e in ino.read()])
 
     async def test_a_trash_folder_is_watched_when_it_syncs(self) -> None:
         trash = self.local / ".Trash-1000" / "files"

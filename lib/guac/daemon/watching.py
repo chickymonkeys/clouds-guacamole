@@ -12,6 +12,7 @@ from ..inotify import (
     IN_DELETE_SELF,
     IN_IGNORED,
     IN_ISDIR,
+    IN_MODIFY,
     IN_MOVE_SELF,
     IN_MOVED_TO,
     IN_Q_OVERFLOW,
@@ -201,6 +202,17 @@ class WatchingMixin(DaemonCore):
                 self._folder_wds.get(fid, set()).discard(ev.wd)
                 continue
             if f is None:
+                continue
+            if ev.mask & IN_MODIFY:
+                # A write, one of many until the file is closed: closing it wakes the
+                # syncer. Until then no check may be skipped past it
+                if (f.cursor or f.run_cursor) and not (
+                    ev.name
+                    and self._matcher(f).ignored(
+                        _relative(os.path.join(dirpath, ev.name), f.local), False
+                    )
+                ):
+                    self._forget_cursor(f)
                 continue
             # Never-synced files and folders never wake the syncer
             if ev.name and self._matcher(f).ignored(

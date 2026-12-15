@@ -26,9 +26,11 @@ IN_ISDIR = 0x40000000
 IN_NONBLOCK = os.O_NONBLOCK
 IN_CLOEXEC = os.O_CLOEXEC
 
-# What a folder kept local is watched for: anything that changes its content or tree
+# What a folder kept local is watched for: anything that changes its content or tree.
+# IN_MODIFY: a file written but not closed yet, or not for hours (a log, a database)
 WATCH_MASK = (
     IN_CLOSE_WRITE
+    | IN_MODIFY
     | IN_ATTRIB
     | IN_MOVED_FROM
     | IN_MOVED_TO

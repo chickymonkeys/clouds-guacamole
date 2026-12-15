@@ -27,7 +27,7 @@ sys.path.insert(0, str(REPO))
 from guac import cloud_changes, config, filters
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
-from guac.inotify import IN_CLOSE_WRITE, Event, Inotify
+from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, Event, Inotify
 
 from tests.recovery_sandbox import MockedJobs
 from tests.test_watching import FakeInotify
@@ -315,6 +315,24 @@ class LocalChanges(Probing):
     async def test_a_name_never_synced_changes_nothing(self) -> None:
         self.assertTrue(self.d._matcher(self.f).ignored("x.tmp"))
         self.event("x.tmp")
+        await self.assert_skipped()
+
+    async def test_a_file_written_and_still_open_runs_the_check(self) -> None:
+        await self.assert_skipped()
+        self.event("app.log", IN_MODIFY)
+        self.assertFalse(self.f.dirty_since, "only closing it wakes the syncer")
+        self.assertTrue(await self.check())
+        # Written while a sync runs, perhaps after bisync looked
+        await self.assert_skipped()
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        await self.passes()
+        self.assertTrue(self.f.job_id)
+        self.event("app.log", IN_MODIFY)
+        await self.d._finish_sync(self.f, {"success": True})
+        self.assertIsNone(self.f.cursor)
+
+    async def test_a_write_to_a_file_never_synced_changes_nothing(self) -> None:
+        self.event("x.tmp", IN_MODIFY)
         await self.assert_skipped()
 
     async def test_an_edit_runs_the_check(self) -> None:
