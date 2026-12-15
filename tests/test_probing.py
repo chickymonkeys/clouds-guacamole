@@ -655,6 +655,26 @@ class DriveIds(Probing):
         await self.passes()
         self.assertEqual(self.feed.calls[-1], "bisync a")
 
+    async def test_what_the_sync_writes_here_forgets_its_listing(self) -> None:
+        """An item that came after the listing, written here by the sync, and gone from
+        the folder before the next probe: only the sync's own write tells. drive_folders
+        relies on it."""
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.passes()
+        self.assertTrue(self.f.job_id)
+        self.assertIs(self.f.next_cursor and self.f.next_cursor.ids, IDS)
+        (self.local / "came.md").write_text("brought down")
+        wd = self.ino.wds[str(self.local)]
+        self.ino.events.append(Event(wd, IN_MODIFY, 0, "came.md"))
+        self.ino.events.append(Event(wd, IN_CLOSE_WRITE, 0, "came.md"))
+        self.d._on_inotify()
+        await self.d._finish_sync(self.f, {"success": True})
+        self.assertIsNone(self.f.cursor, "no cursor, with its IDs, outlives the write")
+        self.assertFalse(
+            self.d._may_skip(self.f, time.time()), "its next check is full"
+        )
+
     async def test_a_write_while_it_lists_ends_it_and_its_sync_starts(self) -> None:
         """A file written and still open: no close, so not dirty, but the cursor goes."""
 

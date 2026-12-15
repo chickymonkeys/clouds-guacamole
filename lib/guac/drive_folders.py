@@ -13,6 +13,9 @@ sync lists it, and the feed read since that token counts only changes that may b
   beside it, whatever its kind: rclone takes the first of that name Drive answers with.
 
 Anything that left the folder between the token and the listing, the sync after listed gone.
+An item that came after the listing, and left before the next probe, reads as no change: what
+vouches for it is the daemon's, not this module's. If the sync saw it, it wrote it here, and
+that write forgets the cursor (probing, watching): bisync's own writes must stay watched.
 """
 
 import urllib.parse
