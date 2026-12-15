@@ -2,7 +2,8 @@
 
 rclone offers no change feed (no rc command, no backend command), so this calls the providers'
 own change APIs with the remote's OAuth client and token from rclone.conf: on Dropbox a cursor
-for one folder and everything under it, on Drive a page token for the whole account. rclone.conf
+for one folder and everything under it, on Drive a page token for the whole account, read for
+one folder with the IDs listed under it (folder_ids). rclone.conf
 is only ever read, and only for the client and the refresh token: the access token used is
 this module's own, kept in memory and refreshed when it expires (about hourly). No error raised
 here carries a token, a secret or anything the cloud answered, and nothing here logs.
@@ -18,7 +19,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -38,6 +40,14 @@ _TOKEN_URLS = {
 }
 KINDS = frozenset(_TOKEN_URLS)  # the rclone remote types asked here
 _DRIVE = "https://www.googleapis.com/drive/v3/changes"
+_FILES = "https://www.googleapis.com/drive/v3/files"
+_FOLDER = "application/vnd.google-apps.folder"
+_SHORTCUT = "application/vnd.google-apps.shortcut"
+MAX_IDS = 200_000  # a folder with more items keeps the account-wide rule
+_GROUP = 50  # folders listed in one question, as rclone's --fast-list asks
+_CHANGE_PAGES = (
+    10  # of 1000 changes: more since a folder's cursor count as a change to it
+)
 _DROPBOX = "https://api.dropboxapi.com/2/files/list_folder/"
 _DROPBOX_ACCOUNT = "https://api.dropboxapi.com/2/users/get_current_account"
 _GET: Any = object()  # a call with no body
@@ -69,6 +79,14 @@ class CloudError(Exception):
     def __init__(self, message: str, status: int = 0):
         super().__init__(message)
         self.status = status  # the HTTP status the cloud refused with, if it did
+
+
+@dataclass(frozen=True)
+class FolderIds:
+    """A Drive folder as listed, to tell its changes from the rest of the account's."""
+
+    inside: frozenset[str]  # the folder itself and every item under it
+    above: frozenset[str]  # the folders its path goes through, but My Drive itself
 
 
 class Account:
@@ -115,16 +133,33 @@ class Account:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
 
-    def probe(self, cursor: str) -> str | None:
-        """The cursor to keep if nothing changed since cursor, None if something did.
+    def probe(self, cursor: str, folder: FolderIds | None = None) -> str | None:
+        """The cursor to keep if nothing changed since cursor, None if something did: on
+        Drive, given the folder's IDs as listed after cursor was taken, in that folder only.
         CloudError when the cloud can't tell, for whatever reason."""
         kind, ask, ident = self._session()
         own, _, value = cursor.partition(":")
         if own != ident:
             # Signed in again, perhaps as someone else: this cursor says nothing about it
             raise CloudError("the account changed")
-        new = (_dropbox_since if kind == "dropbox" else _drive_since)(ask, value)
+        if kind == "dropbox":
+            new = _dropbox_since(ask, value)
+        elif folder is None:
+            new = _drive_since(ask, value)
+        else:
+            new = _drive_since_in(ask, value, folder)
         return None if new is None else f"{ident}:{new}"
+
+    def folder_ids(self, path: str, give_up: Callable[[], bool]) -> FolderIds | None:
+        """The Drive folder at path as rclone sees it, listed in full. None where its IDs
+        would not tell its changes apart: My Drive itself, a path rclone may resolve otherwise
+        (a name not unique, a shortcut), a shortcut inside (rclone follows it, and its
+        target's changes carry the target's ID), or too many items. give_up() is asked
+        between pages: True ends it with CloudError."""
+        kind, ask, _ = self._session()
+        if kind != "drive":
+            raise CloudError("not a Drive")
+        return _drive_folder(ask, path, give_up)
 
     def _session(self) -> tuple[str, Ask, str]:
         """The remote's type, how to ask it, and who it signs in as."""
@@ -298,6 +333,127 @@ def _drive_since(ask: Ask, token: str) -> str | None:
     if not isinstance(new, str) or not new:
         raise CloudError("unexpected answer")  # an empty page with more to come
     return new
+
+
+def _drive_since_in(ask: Ask, token: str, folder: FolderIds) -> str | None:
+    """Drive's changes since token, as _drive_since, but only those to folder count."""
+    query = {
+        "pageToken": token,
+        "pageSize": "1000",
+        "fields": "nextPageToken,newStartPageToken,"
+        "changes(changeType,fileId,removed,file(parents))",
+        **_DRIVE_SCOPE,
+    }
+    for _ in range(_CHANGE_PAGES):
+        ans = ask(f"{_DRIVE}?{urllib.parse.urlencode(query)}")
+        changes = ans.get("changes")
+        if not isinstance(changes, list):
+            raise CloudError("unexpected answer")
+        if any(_touches(c, folder) for c in changes):
+            return None
+        new, more = ans.get("newStartPageToken"), ans.get("nextPageToken")
+        if isinstance(new, str) and new:
+            return new
+        if not isinstance(more, str) or not more:
+            raise CloudError("unexpected answer")
+        query["pageToken"] = more
+    return None  # too many to read: as good as one in the folder
+
+
+def _touches(change: Any, folder: FolderIds) -> bool:
+    """Whether a change may be to folder: an item in it as listed, or one now in a folder
+    in it. Anything new under it is either, through its topmost new folder. Anything that
+    left it before it was listed, the sync after listed gone. A change it can't read counts."""
+    if not isinstance(change, dict) or change.get("changeType") != "file":
+        return True
+    fid, removed = change.get("fileId"), change.get("removed")
+    if not isinstance(fid, str) or fid in folder.inside or fid in folder.above:
+        return True
+    if removed is True:
+        return False  # gone, or no longer shared: what it was, only its ID says
+    file = change.get("file")
+    parents = file.get("parents") if isinstance(file, dict) else None
+    if removed is not False or not isinstance(parents, list) or not parents:
+        return True
+    return not folder.inside.isdisjoint(parents)
+
+
+def _drive_folder(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None:
+    """folder_ids: the path walked down from My Drive, then everything under it, a level at
+    a time, as rclone lists with --fast-list."""
+    path_ids: list[str] = []  # each folder of the path, from the top
+    parent = "root"
+    for name in path.split("/") if path else []:
+        found = [
+            item
+            for item in _drive_list(
+                ask, f"'{parent}' in parents and name = '{_quoted(name)}'", give_up
+            )
+            if item.get("name") == name
+        ]
+        if len(found) != 1 or found[0].get("mimeType") != _FOLDER:
+            return None
+        parent = found[0]["id"]
+        path_ids.append(parent)
+    if not path_ids:
+        return None  # My Drive itself: every change in it is under it
+    inside, todo = {parent}, [parent]
+    while todo:
+        group, todo = todo[:_GROUP], todo[_GROUP:]
+        q = " or ".join(f"'{i}' in parents" for i in group)
+        items = list(_drive_list(ask, f"({q})", give_up))
+        if not items and len(group) > 1:
+            # Drive sometimes answers "a in parents or b in parents" with nothing (rclone
+            # #3114, #4289): only a folder asked alone is believed empty
+            items = [
+                i
+                for one in group
+                for i in _drive_list(ask, f"'{one}' in parents", give_up)
+            ]
+        for item in items:
+            # A resource key: an old link-shared item, listed only with it, as rclone does
+            if item.get("mimeType") == _SHORTCUT or item.get("resourceKey"):
+                return None
+            inside.add(item["id"])
+            if item.get("mimeType") == _FOLDER:
+                todo.append(item["id"])
+        if len(inside) > MAX_IDS:
+            return None
+    return FolderIds(frozenset(inside), frozenset(path_ids[:-1]))
+
+
+def _drive_list(
+    ask: Ask, q: str, give_up: Callable[[], bool]
+) -> Iterator[dict[str, Any]]:
+    """Every item files.list finds for q, as rclone lists: none in the bin."""
+    query = {
+        "q": f"{q} and trashed = false",
+        "pageSize": "1000",
+        "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType,resourceKey)",
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+    }
+    while True:
+        if give_up():
+            raise CloudError("given up")
+        ans = ask(f"{_FILES}?{urllib.parse.urlencode(query)}")
+        files, more = ans.get("files"), ans.get("nextPageToken")
+        if not isinstance(files, list) or ans.get("incompleteSearch"):
+            raise CloudError("unexpected answer")
+        for item in files:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str)):
+                raise CloudError("unexpected answer")
+            yield item
+        if not more:
+            return
+        if not isinstance(more, str):
+            raise CloudError("unexpected answer")
+        query["pageToken"] = more
+
+
+def _quoted(name: str) -> str:
+    """name inside '' in a Drive query."""
+    return name.replace("\\", "\\\\").replace("'", "\\'")
 
 
 def _request(req: urllib.request.Request) -> dict[str, Any]:

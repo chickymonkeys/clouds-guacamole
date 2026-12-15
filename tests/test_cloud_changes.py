@@ -366,6 +366,227 @@ class Drive(Base):
             acct.probe(token)
 
 
+FOLDER, SHORTCUT = cloud_changes._FOLDER, cloud_changes._SHORTCUT
+
+
+def item(fid: str, mime: str = "text/plain", **more: str) -> dict[str, str]:
+    return {"id": fid, "name": fid, "mimeType": mime, **more}
+
+
+def folder(*inside: str, above: tuple[str, ...] = ()) -> cloud_changes.FolderIds:
+    return cloud_changes.FolderIds(frozenset(inside), frozenset(above))
+
+
+class DriveFolder(Base):
+    """Listing a Drive folder's IDs, as rclone sees the folder."""
+
+    def ids(self, path: str, *answers: object) -> tuple[object, Cloud]:
+        acct = self.write("drive")
+        cloud = self.answers(*answers)
+        return acct.folder_ids(path, lambda: False), cloud
+
+    def test_the_path_walked_down_then_everything_under_it(self) -> None:
+        ids, cloud = self.ids(
+            "w/It's",
+            {"files": [item("w", FOLDER), item("W", FOLDER)]},
+            {"files": [{**item("f", FOLDER), "name": "It's"}]},
+            {"files": [item("x"), item("sub", FOLDER)], "nextPageToken": "p2"},
+            {"files": [item("y")]},
+            {"files": [item("z")]},
+        )
+        self.assertEqual(ids, folder("f", "x", "sub", "y", "z", above=("w",)))
+        q = [cloud.query(i)["q"] for i in range(5)]
+        self.assertEqual(
+            q[:2],
+            [
+                "'root' in parents and name = 'w' and trashed = false",
+                "'w' in parents and name = 'It\\'s' and trashed = false",
+            ],
+        )
+        self.assertEqual(
+            q[2:],
+            ["('f' in parents) and trashed = false"] * 2
+            + ["('sub' in parents) and trashed = false"],
+        )
+        self.assertEqual(cloud.query(3)["pageToken"], "p2")
+        self.assertEqual(
+            {k: v for k, v in cloud.query(2).items() if k != "q"},
+            {
+                "pageSize": "1000",
+                "fields": "nextPageToken,incompleteSearch,"
+                "files(id,name,mimeType,resourceKey)",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+        )
+        for req in cloud.requests:
+            self.assertTrue(
+                req.full_url.startswith("https://www.googleapis.com/drive/v3/files?")
+            )
+            self.assertEqual(req.get_method(), "GET")
+
+    def test_folders_asked_fifty_at_a_time_and_alone_if_none_answers(self) -> None:
+        subs = [item(f"s{i}", FOLDER) for i in range(51)]
+        ids, cloud = self.ids(
+            "f",
+            {"files": [item("f", FOLDER)]},
+            {"files": subs},
+            # Nothing in s0..s49 together: Drive's bug, or all empty. Each is asked alone
+            {"files": []},
+            *[{"files": []}] * 49,
+            {"files": [item("deep")]},
+            {"files": []},  # s50, alone in its group, is empty
+        )
+        assert isinstance(ids, cloud_changes.FolderIds)
+        self.assertIn("deep", ids.inside)
+        self.assertEqual(len(ids.inside), 1 + 51 + 1)
+        self.assertEqual(cloud.query(2)["q"].count(" in parents"), 50)
+        self.assertEqual(cloud.query(3)["q"], "'s0' in parents and trashed = false")
+        self.assertEqual(cloud.query(53)["q"], "('s50' in parents) and trashed = false")
+        self.assertEqual(len(cloud.requests), 54)
+
+    def test_no_ids_where_they_would_not_tell_its_changes_apart(self) -> None:
+        top = {"files": [item("f", FOLDER)]}
+        for why, path, answers in (
+            ("My Drive itself", "", ()),
+            ("not there", "f", ({"files": []},)),
+            ("not unique", "F", ({"files": [item("F", FOLDER), item("F", FOLDER)]},)),
+            ("a shortcut in the path", "F", ({"files": [item("F", SHORTCUT)]},)),
+            (
+                "a file by that name too",
+                "F",
+                ({"files": [item("F", FOLDER), item("F")]},),
+            ),
+            ("a shortcut inside", "f", (top, {"files": [item("s", SHORTCUT)]})),
+            ("a resource key", "f", (top, {"files": [item("x", resourceKey="k")]})),
+        ):
+            with self.subTest(why=why):
+                ids, cloud = self.ids(path, *answers)
+                self.assertIsNone(ids)
+                self.assertEqual(cloud.answers, [], "asked all it was meant to")
+
+    def test_too_many_items(self) -> None:
+        with patch.object(cloud_changes, "MAX_IDS", 3):
+            ids, _ = self.ids(
+                "f", {"files": [item("f", FOLDER)]}, {"files": [item("a"), item("b")]}
+            )
+            self.assertIsNotNone(ids)
+            ids, _ = self.ids(
+                "f",
+                {"files": [item("f", FOLDER)]},
+                {"files": [item("a"), item("b"), item("c")]},
+            )
+            self.assertIsNone(ids)
+
+    def test_anything_odd_or_given_up_means_it_cannot_tell(self) -> None:
+        top = {"files": [item("f", FOLDER)]}
+        for answer in (
+            {"files": [], "incompleteSearch": True},
+            {"files": [{"name": "no id"}]},
+            {"files": "x"},
+            {"files": [], "nextPageToken": 5},
+            500,
+        ):
+            with self.subTest(answer=answer), self.assertRaises(CloudError):
+                self.ids("f", top, answer)
+        acct = self.write("drive")
+        cloud = self.answers(top, {"files": [item("x")], "nextPageToken": "p"})
+        asked = []
+
+        def give_up() -> bool:
+            asked.append(1)
+            return len(asked) > 2
+
+        with self.assertRaises(CloudError):
+            acct.folder_ids("f", give_up)
+        self.assertEqual(len(cloud.requests), 2, "no page asked once given up")
+        with self.assertRaises(CloudError):
+            self.write("dropbox").folder_ids("F", lambda: False)
+
+
+class DriveFolderChanges(Base):
+    """A Drive cursor read for one folder: only changes to it count."""
+
+    def probe(self, *answers: object) -> tuple[str | None, Cloud]:
+        acct = self.write("drive")
+        cloud = self.answers({"startPageToken": "100"}, *answers)
+        token = acct.take("F")
+        new = acct.probe(token, folder("f", "x", "sub", above=("top",)))
+        return None if new is None else new.partition(":")[2], cloud
+
+    def test_changes_elsewhere_are_no_change(self) -> None:
+        def change(fid: str, **file: object) -> dict[str, object]:
+            return {"changeType": "file", "fileId": fid, "removed": False, "file": file}
+
+        removed = {"changeType": "file", "fileId": "gone", "removed": True}
+        same = [
+            change("e", parents=["elsewhere"]),
+            change("sibling", parents=["top"]),  # beside a folder of its path
+            removed,
+        ]
+        for c in same:
+            with self.subTest(change=c):
+                new, cloud = self.probe({"changes": [c], "newStartPageToken": "101"})
+                self.assertEqual(new, "101")
+        self.assertEqual(
+            cloud.query(1),
+            {
+                "pageToken": "100",
+                "pageSize": "1000",
+                "fields": "nextPageToken,newStartPageToken,"
+                "changes(changeType,fileId,removed,file(parents))",
+                "includeRemoved": "true",
+                "restrictToMyDrive": "false",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+            },
+        )
+        changed = [
+            change("x", parents=["elsewhere"]),  # moved out
+            change("new", parents=["sub"]),  # new, or moved in
+            change("new", parents=["elsewhere", "f"]),
+            change("f", parents=["top"]),  # the folder itself
+            change("top", parents=["root"]),  # a folder of its path: renamed, moved
+            {**removed, "fileId": "x"},
+            # What it can't read counts
+            {"changeType": "drive", "driveId": "d"},
+            change("e"),
+            change("e", parents=[]),
+            {"changeType": "file", "fileId": "e", "file": {"parents": ["e2"]}},
+            {"changeType": "file", "fileId": "e", "removed": False},
+            {"changeType": "file", "removed": False, "file": {"parents": ["e2"]}},
+            {**removed, "removed": None},
+            "x",
+        ]
+        for c in changed:
+            with self.subTest(change=c):
+                new, _ = self.probe(
+                    {
+                        "changes": [change("e", parents=["e2"]), c],
+                        "newStartPageToken": "101",
+                    }
+                )
+                self.assertIsNone(new)
+
+    def test_every_page_read_up_to_a_limit(self) -> None:
+        elsewhere = {
+            "changeType": "file",
+            "fileId": "e",
+            "removed": False,
+            "file": {"parents": ["e2"]},
+        }
+        pages = [{"changes": [elsewhere], "nextPageToken": f"p{i}"} for i in range(9)]
+        new, cloud = self.probe(*pages, {"changes": [], "newStartPageToken": "200"})
+        self.assertEqual(new, "200")
+        self.assertEqual(cloud.query(10)["pageToken"], "p8")
+        new, cloud = self.probe(*pages, {"changes": [], "nextPageToken": "p9"})
+        self.assertIsNone(new, "more than ten pages: as good as a change")
+        self.assertEqual(len(cloud.requests), 11)
+        for answer in ({"changes": []}, {"changes": [], "nextPageToken": 3}, {"x": 1}):
+            with self.subTest(answer=answer), self.assertRaises(CloudError):
+                self.probe(answer)
+
+
 class Tokens(Base):
     def test_its_own_token_refreshed_in_memory_once_per_lifetime(self) -> None:
         for kind, url in (
