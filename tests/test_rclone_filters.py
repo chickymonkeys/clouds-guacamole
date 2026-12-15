@@ -12,6 +12,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -161,17 +162,28 @@ class HandedToRclone(MockedJobs):
                 self.assertEqual(self.compiled.read_bytes(), data)
                 self.assertEqual(paths.filters_file().read_bytes(), data)
 
-    async def test_a_failed_start_logs_one_line(self) -> None:
+    async def test_a_failed_start_logs_one_line_until_it_changes(self) -> None:
         break_filters_txt("deleted")
         self.d._global_filters_changed()
-        self.f.next_due = 0
         self.d.engine_state = "running"
         with self.assertLogs("guac", "WARNING") as logged:
-            await self.d._start_due_folders()
+            for _ in range(3):
+                self.f.next_due = self.f.retry_at = 0
+                await self.d._start_due_folders()
         self.assertEqual(len(logged.records), 1)
         self.assertEqual(logged.records[0].levelname, "WARNING")
         self.assertIsNone(logged.records[0].exc_info)
         self.assertIn(str(paths.filters_file()), logged.output[0])
+
+    async def test_a_start_that_times_out_says_so(self) -> None:
+        self.d._start_sync = AsyncMock(side_effect=asyncio.TimeoutError())
+        self.d.engine_state = "running"
+        self.f.next_due = 0
+        with self.assertLogs("guac", "WARNING") as logged:
+            await self.d._start_due_folders()
+        self.assertEqual(self.f.error, f"{self.f.local} did not respond")
+        self.assertEqual(len(logged.records), 1)
+        self.assertIn("did not respond", logged.output[0])
 
     async def test_the_old_version_resyncing_in_between_costs_one_repair(self) -> None:
         await self.start()

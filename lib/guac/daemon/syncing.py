@@ -219,18 +219,21 @@ class SyncingMixin(DaemonCore):
             try:
                 started = await self._start_sync(f)
             except Exception as e:
-                if isinstance(e, OSError):
-                    # One line: a missing filters.txt is retried every 15 s until it's back
-                    log.warning("could not start sync of %s: %s", f.id, e)
+                # Shown on the folder, and retried soon: most causes are passing
+                if isinstance(e, (asyncio.TimeoutError, OSError)):
+                    # Before OSError: since Python 3.11 a timeout is one
+                    error = (
+                        f"{f.local} did not respond"
+                        if isinstance(e, asyncio.TimeoutError)
+                        else f"Can't use {e.filename or f.local}: {e.strerror or e}"
+                    )
+                    # One line, once: a missing filters.txt is retried until it's back
+                    if error != f.error:
+                        log.warning("could not start sync of %s: %s", f.id, error)
                 else:
                     log.exception("could not start sync of %s", f.id)
-                # Shown on the folder, and retried soon: most causes are passing
-                if isinstance(e, OSError):
-                    f.error = f"Can't use {e.filename or f.local}: {e.strerror or e}"
-                elif isinstance(e, asyncio.TimeoutError):
-                    f.error = f"{f.local} did not respond"
-                else:
-                    f.error = f"Could not start the sync: {util.clean_error(str(e)) or type(e).__name__}"
+                    error = f"Could not start the sync: {util.clean_error(str(e)) or type(e).__name__}"
+                f.error = error
                 f.error_kind = "other"
                 f.retry_at = now + 15
                 self.mark()
