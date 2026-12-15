@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""What guacd hands rclone: the compiled copy of a folder's rules, and bisync's md5 for it.
+
+python3 tests/test_rclone_filters.py
+"""
+
+import asyncio
+import hashlib
+import shutil
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from guac import config, filters, paths
+from guac.compiled_filters import compile_rules
+
+from tests.recovery_sandbox import MockedJobs, RecoverySandbox
+
+
+def md5_file(path: Path) -> Path:
+    return path.with_name(path.name + ".md5")
+
+
+def as_bisync_stored(path: Path) -> None:
+    """The md5 bisync writes next to its filters file at a resync: hex digits, no newline."""
+    md5_file(path).write_text(hashlib.md5(path.read_bytes()).hexdigest())
+
+
+class HandedToRclone(MockedJobs):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.compiled = paths.rclone_filters_file("a")
+
+    def md5_of_compiled(self) -> str:
+        return md5_file(self.compiled).read_text()
+
+    async def test_rclone_reads_the_compiled_rules(self) -> None:
+        params = await self.start()
+        self.assertEqual(params["filtersFile"], str(self.compiled))
+        self.assertEqual(
+            self.compiled.read_text(), compile_rules(self.d._global_filters)
+        )
+        self.assertEqual(
+            paths.filters_file().read_text(),
+            config.DEFAULT_FILTERS,
+            "the user's file is left as it was",
+        )
+
+    async def test_an_updated_folder_carries_on_without_a_resync(self) -> None:
+        # What the previous version left: bisync's md5 of filters.txt itself
+        as_bisync_stored(paths.filters_file())
+        params = await self.start()
+        self.assertNotIn("resync", params)
+        self.assertEqual(
+            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
+        )
+
+    async def test_a_filters_txt_with_windows_line_ends_carries_on_too(self) -> None:
+        paths.filters_file().write_bytes(
+            config.DEFAULT_FILTERS.replace("\n", "\r\n").encode()
+        )
+        as_bisync_stored(paths.filters_file())
+        self.d._read_global_filters()
+        self.f.filters_md5 = self.d._global_md5
+        params = await self.start()
+        self.assertNotIn("resync", params)
+        self.assertEqual(
+            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
+        )
+
+    async def test_a_folder_with_its_own_list_carries_on_too(self) -> None:
+        self.f.excludes = ["*.log", "*.aux", "build/"]
+        own = paths.folder_filters_file("a")
+        config.write_text_atomic(own, filters.override_text(self.f.excludes))
+        as_bisync_stored(own)
+        self.f.filters_md5 = filters.digest(own.read_text())
+        params = await self.start()
+        self.assertNotIn("resync", params)
+        self.assertIn("- {*.log,*.aux}\n", self.compiled.read_text())
+        self.assertEqual(
+            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
+        )
+
+    async def test_rules_bisync_never_resynced_with_keep_its_old_md5(self) -> None:
+        # The previous version's filters.txt.md5 is for other rules: an edit no sync used yet
+        config.write_text_atomic(paths.filters_file(), "- *.old\n")
+        as_bisync_stored(paths.filters_file())
+        config.write_text_atomic(paths.filters_file(), config.DEFAULT_FILTERS)
+        await self.start()
+        self.assertFalse(md5_file(self.compiled).exists())
+
+    async def test_rules_put_back_after_a_failed_resync_still_need_one(self) -> None:
+        # A resync with other rules stored their md5 and failed; the rules were then put back
+        config.write_text_atomic(self.compiled, compile_rules("- *.new\n"))
+        as_bisync_stored(self.compiled)
+        stored = self.md5_of_compiled()
+        await self.start()
+        self.assertEqual(self.md5_of_compiled(), stored, "bisync refuses: a repair")
+
+    async def test_the_same_rules_compiled_differently_need_no_resync(self) -> None:
+        # Written by a version that merged less: the same rules digest in the header
+        old = compile_rules(self.d._global_filters).replace(
+            "- {.~lock.*#,~$*,", "- .~lock.*#\n- {~$*,"
+        )
+        config.write_text_atomic(self.compiled, old)
+        as_bisync_stored(self.compiled)
+        params = await self.start()
+        self.assertNotIn("resync", params)
+        self.assertEqual(
+            self.compiled.read_text(), compile_rules(self.d._global_filters)
+        )
+        self.assertEqual(
+            self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
+        )
+
+
+@unittest.skipUnless(shutil.which("rclone"), "real-job coverage needs rclone")
+class RealBisyncHandover(RecoverySandbox):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.compiled = paths.rclone_filters_file("a")
+        self.f.initialized = False
+        (self.cloud / "a.md").write_text("a\n")
+        (self.cloud / "b.tmp").write_text("never synced\n")
+        await self.sync()
+        self.assertEqual(self.state()["state"], "synced")
+
+    async def sync(self) -> None:
+        self.assertTrue(await self.d._start_sync(self.f))
+        deadline = time.monotonic() + 20
+        while self.f.job_id and time.monotonic() < deadline:
+            await self.d._poll_job(self.f)
+            await asyncio.sleep(0.05)
+        self.assertFalse(self.f.job_id, "local rclone job timed out")
+
+    async def test_the_first_sync_after_updating_is_an_ordinary_one(self) -> None:
+        # The folder as the previous version left it: bisync read filters.txt itself
+        self.compiled.unlink()
+        md5_file(self.compiled).unlink()
+        as_bisync_stored(paths.filters_file())
+        (self.local / "c.md").write_text("c\n")
+        await self.sync()
+        self.assertFalse(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
+        self.assertTrue((self.cloud / "c.md").exists())
+        self.assertFalse((self.local / "b.tmp").exists(), "still never synced")
+
+    async def test_an_edit_resyncs_once_then_syncs_as_usual(self) -> None:
+        text = paths.filters_file().read_text() + "- *.log\n"
+        config.write_text_atomic(paths.filters_file(), text)
+        self.d._global_filters_changed()
+        (self.local / "c.log").write_text("c\n")
+        (self.local / "c.md").write_text("c\n")
+        await self.sync()
+        self.assertTrue(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
+        self.assertTrue((self.cloud / "c.md").exists())
+        self.assertFalse((self.cloud / "c.log").exists(), "excluded now")
+        await self.sync()
+        self.assertFalse(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 """Filesystem work guacd hands to its threads: mount points, folders, filters, backups."""
 
+import hashlib
 import logging
 import os
 import re
@@ -9,7 +10,7 @@ from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
-from .. import config, paths, util
+from .. import compiled_filters, config, filters, paths, util
 from .common import UserError
 
 log = logging.getLogger("guac")
@@ -173,6 +174,33 @@ def _write_filters(path: Path, text: str) -> None:
     except OSError:
         pass
     config.write_text_atomic(path, text)
+
+
+def _write_rclone_filters(path: Path, rules: str, source: Path) -> None:
+    """Write the compiled copy of a folder's rules that rclone syncs with.
+
+    bisync stores the md5 of its filters file at a resync and refuses any other file until the
+    next one. When the file it last accepted holds the same user rules (the first time, that is
+    the source file rclone used to read itself), the compiled copy selects the same paths, so
+    its md5 is stored too: no resync. Other rules keep the old md5, so bisync still refuses
+    them without the resync guacd plans for them."""
+    text = compiled_filters.compile_rules(rules)
+    last = path if path.exists() else source
+    try:
+        stored = _md5_file(last).read_text()
+        accepted = stored == hashlib.md5(last.read_bytes()).hexdigest()
+        # Its rules as guacd reads them, newlines translated; bisync's md5 is of the bytes
+        held = last.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        accepted, held = False, ""
+    _write_filters(path, text)
+    if accepted and compiled_filters.rules_digest(held) == filters.digest(rules):
+        _write_filters(_md5_file(path), filters.digest(text))
+
+
+def _md5_file(filters_file: Path) -> Path:
+    """Where bisync keeps the md5 of the filters file it last resynced with."""
+    return filters_file.with_name(filters_file.name + ".md5")
 
 
 def _ensure_link(fid: str, target: str) -> str:

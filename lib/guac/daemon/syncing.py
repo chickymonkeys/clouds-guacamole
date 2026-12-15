@@ -25,7 +25,7 @@ from .common import (
     _stats_speed,
 )
 from .core import DaemonCore
-from .fsops import _ensure_link, _write_filters
+from .fsops import _ensure_link, _write_filters, _write_rclone_filters
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -255,11 +255,16 @@ class SyncingMixin(DaemonCore):
         if f.excludes:
             await self.fs(_write_filters, filters_path, filters_text, timeout=5)
         f.run_filters_md5 = filters.digest(filters_text)
+        workdir = paths.ensure_private_dir(paths.bisync_dir(f.id))
+        rclone_filters = paths.rclone_filters_file(f.id)
+        await self.fs(
+            _write_rclone_filters, rclone_filters, filters_text, filters_path, timeout=5
+        )
         params: dict[str, Any] = {
             "path1": providers.bisync_remote_spec(f.remote, rtype, f.path),
             "path2": link,
-            "workdir": str(paths.ensure_private_dir(paths.bisync_dir(f.id))),
-            "filtersFile": str(filters_path),
+            "workdir": str(workdir),
+            "filtersFile": str(rclone_filters),
             "createEmptySrcDirs": True,
             "compare": "size,modtime",
             # Conflicts never lose data: the newer file wins, the other is kept as name.conflictN
