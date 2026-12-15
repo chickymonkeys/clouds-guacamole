@@ -132,7 +132,7 @@ def _dir_id(path: str) -> tuple[int, int]:
 
 # Filesystems only this machine writes to, so inotify hears of every change. Not network or
 # FUSE ones, nor 9p or virtiofs: another machine's writes there send no event
-LOCAL_FILESYSTEMS = frozenset(
+_LOCAL_FILESYSTEMS = frozenset(
     {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs", "tmpfs"}
 )
 
@@ -144,12 +144,12 @@ def _local_id(local: str) -> tuple[int, int] | None:
     dir_id, real = _dir_id(local), os.path.realpath(local)
     mounts = util.read_mountinfo()
     holders = [m for m in mounts if real == m or real.startswith(m.rstrip("/") + "/")]
-    if not holders or mounts[max(holders, key=len)]["fstype"] not in LOCAL_FILESYSTEMS:
+    if not holders or mounts[max(holders, key=len)]["fstype"] not in _LOCAL_FILESYSTEMS:
         return None
     return None if any(m.startswith(real.rstrip("/") + "/") for m in mounts) else dir_id
 
 
-def inotify_sees_all(local: str, dir_id: tuple[int, int]) -> bool:
+def _watches_see_all(local: str, dir_id: tuple[int, int]) -> bool:
     """Whether local's watches still see every change in it: it is still the directory
     watched (a parent renamed, or another directory put in its place, tells them nothing),
     and nothing was mounted in it since."""

@@ -215,7 +215,7 @@ class Skipping(Probing):
         # A gap since the last full sync, then all watched again
         self.f.watched_since = 0
         with patch("time.time", Mock(return_value=time.time() - 3600)):
-            self.d._watch_changed(self.f)  # after the clock went back an hour
+            self.d._update_watched_since(self.f)  # after the clock went back an hour
         self.assertTrue(await self.check())
 
     async def test_a_lost_cursor_runs_the_check(self) -> None:

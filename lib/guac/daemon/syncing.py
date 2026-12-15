@@ -437,8 +437,8 @@ class SyncingMixin(DaemonCore):
             # Rules changed while this sync ran: one more resync, with the new ones
             f.filters_md5 = f.run_filters_md5
             self._check_filters(f)
-            f.last_sync, f.last_changes = now, changes
-            f.full_sync_at = now
+            f.last_sync = f.full_sync_at = now
+            f.last_changes = changes
             f.cursor = run_cursor
             f.expected_checks = checks or f.expected_checks
             f.error = f.error_kind = f.attention = f.attention_code = ""

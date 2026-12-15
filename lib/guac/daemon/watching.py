@@ -56,7 +56,7 @@ class WatchingMixin(DaemonCore):
         """Watch top and below. Until that is done the folder isn't fully watched: counted
         here, not in the task, which starts later."""
         f.watch_pending += 1
-        self._watch_changed(f)
+        self._update_watched_since(f)
         self._spawn(self._add_watches(f, top))
 
     def _ensure_watching(self: "Daemon", f: Folder) -> None:
@@ -71,7 +71,7 @@ class WatchingMixin(DaemonCore):
             # A directory missed before may be watchable now: until then no check is skipped
             self._watch_folder(f)
 
-    def _watch_changed(self, f: Folder) -> None:
+    def _update_watched_since(self, f: Folder) -> None:
         """Keep watched_since: since when no local change can have gone unseen."""
         if not (f.watching and f.watch_complete and not f.watch_pending):
             f.watched_since = 0.0
@@ -88,7 +88,7 @@ class WatchingMixin(DaemonCore):
                 f.watch_complete = False
                 if top == f.local:
                     f.watch_retry_at = time.time() + WATCH_RETRY
-            self._watch_changed(f)
+            self._update_watched_since(f)
 
     async def _watch_dirs(self: "Daemon", f: Folder, top: str) -> bool:
         """Whether every directory from top down now has a watch."""
@@ -199,7 +199,7 @@ class WatchingMixin(DaemonCore):
         if f is not None:
             f.watch_complete = False
             f.modify_since = 0.0
-            self._watch_changed(f)
+            self._update_watched_since(f)
         for wd in self._folder_wds.pop(fid, set()):
             self._wd.pop(wd, None)
             if self.inotify is not None:
@@ -231,7 +231,7 @@ class WatchingMixin(DaemonCore):
             if ev.mask & IN_UNMOUNT and f is not None:
                 # What is there now is another filesystem's, and unwatched
                 f.watch_complete = False
-                self._watch_changed(f)
+                self._update_watched_since(f)
             if ev.mask & IN_IGNORED:
                 self._wd.pop(ev.wd, None)
                 self._folder_wds.get(fid, set()).discard(ev.wd)
@@ -261,7 +261,7 @@ class WatchingMixin(DaemonCore):
                 self._watch_tree(f, os.path.join(dirpath, ev.name))
             if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF) and dirpath == f.local:
                 f.watching = False
-                self._watch_changed(f)
+                self._update_watched_since(f)
             touched.add(fid)
             self._mark_folder_dirty(f, now)
         for fid in touched:
@@ -275,7 +275,7 @@ class WatchingMixin(DaemonCore):
         watch: each syncs, and is walked again after."""
         for f in self.folders.values():
             f.watch_complete = False
-            self._watch_changed(f)
+            self._update_watched_since(f)
             self._mark_folder_dirty(f, now)
             self._recent_changed(f"folder:{f.id}", 2)
 

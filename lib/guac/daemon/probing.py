@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .. import cloud_changes
 from .common import Cursor, Folder
 from .core import DaemonCore
-from .fsops import inotify_sees_all
+from .fsops import _watches_see_all
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -181,7 +181,7 @@ class ProbingMixin(DaemonCore):
         watched anew."""
         try:
             if f.local_id and await self.fs(
-                inotify_sees_all, f.local, f.local_id, timeout=2
+                _watches_see_all, f.local, f.local_id, timeout=2
             ):
                 return True
         except asyncio.TimeoutError:
