@@ -33,7 +33,7 @@ from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
 from tests.recovery_sandbox import FakeInotify, MockedJobs
 
-IDS = drive_folders.FolderIds(frozenset({"f", "x"}), frozenset({"top"}))
+IDS = drive_folders.FolderIds(frozenset({"f", "x"}), {"top": ("Top", frozenset({"r"}))})
 
 
 class Feed:

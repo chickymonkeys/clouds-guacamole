@@ -19,7 +19,9 @@ from guac.cloud_api import GET, CloudError
 from guac.drive_folders import FolderIds, listed, since
 
 FOLDER, SHORTCUT = drive_folders._FOLDER, drive_folders._SHORTCUT
-F = FolderIds(frozenset({"f", "x", "sub"}), frozenset({"top", "mine"}))
+# The folders of the path, as listed: f is in Mine/top, My Drive's ID being "root-id"
+ABOVE = {"top": ("top", frozenset({"mine"})), "mine": ("Mine", frozenset({"root-id"}))}
+F = FolderIds(frozenset({"f", "x", "sub"}), ABOVE)
 
 
 class Ask:
@@ -50,6 +52,12 @@ def change(fid: str, **file: object) -> dict[str, object]:
     return {"changeType": "file", "fileId": fid, "removed": False, "file": file}
 
 
+def as_listed(fid: str) -> dict[str, object]:
+    """A change to a folder of the path that leaves it as listed."""
+    name, parents = ABOVE[fid]
+    return change(fid, name=name, parents=sorted(parents), trashed=False)
+
+
 def never() -> bool:
     return False
 
@@ -59,8 +67,8 @@ class Listing(unittest.TestCase):
 
     def test_the_path_walked_down_then_everything_under_it(self) -> None:
         ask = Ask(
-            {"files": [item("w", FOLDER), item("W", FOLDER)]},
-            {"files": [item("f", FOLDER, name="It's")]},
+            {"files": [item("w", FOLDER, parents=["root-id"]), item("W", FOLDER)]},
+            {"files": [item("f", FOLDER, name="It's", parents=["w"])]},
             {"files": [item("x"), item("sub", FOLDER)], "nextPageToken": "p2"},
             {"files": [item("y")]},
             {"files": [item("z")]},
@@ -68,7 +76,10 @@ class Listing(unittest.TestCase):
         ids = listed(ask, "w/It's", never)
         self.assertEqual(
             ids,
-            FolderIds(frozenset({"f", "x", "sub", "y", "z"}), frozenset({"w"})),
+            FolderIds(
+                frozenset({"f", "x", "sub", "y", "z"}),
+                {"w": ("w", frozenset({"root-id"}))},
+            ),
         )
         q = [ask.query(i)["q"] for i in range(5)]
         self.assertEqual(
@@ -92,7 +103,7 @@ class Listing(unittest.TestCase):
             {
                 **common,
                 "fields": "nextPageToken,incompleteSearch,"
-                "files(id,name,mimeType,resourceKey)",
+                "files(id,name,mimeType,parents,resourceKey)",
             },
         )
         self.assertEqual(
@@ -138,6 +149,11 @@ class Listing(unittest.TestCase):
                 "a file by that name too",
                 "F",
                 ({"files": [item("F", FOLDER), item("F")]},),
+            ),
+            (
+                "a resource key on the path",
+                "F",
+                ({"files": [item("F", FOLDER, resourceKey="k")]},),
             ),
             ("a shortcut inside", "f", (top, {"files": [item("s", SHORTCUT)]})),
             (
@@ -202,7 +218,7 @@ class Changes(unittest.TestCase):
                 "pageToken": "100",
                 "pageSize": "1000",
                 "fields": "nextPageToken,newStartPageToken,"
-                "changes(changeType,fileId,removed,file(parents))",
+                "changes(changeType,fileId,removed,file(name,parents,trashed))",
                 "includeRemoved": "true",
                 "restrictToMyDrive": "false",
                 "includeItemsFromAllDrives": "true",
@@ -214,6 +230,7 @@ class Changes(unittest.TestCase):
         for why, c in (
             ("elsewhere", change("e", parents=["elsewhere"])),
             ("a child added beside the path", change("new", parents=["top"])),
+            ("the folder of the path it was added to", as_listed("top")),
             (
                 "removed, and never listed",
                 {"changeType": "file", "fileId": "gone", "removed": True},
@@ -224,6 +241,8 @@ class Changes(unittest.TestCase):
         ):
             with self.subTest(why=why):
                 self.assertEqual(self.since(c), "101")
+        both = (change("new", parents=["top"]), as_listed("top"), as_listed("mine"))
+        self.assertEqual(self.since(*both), "101", "a child added beside the path")
 
     def test_changes_that_may_be_to_the_folder(self) -> None:
         top_file: dict[str, Any] = {
@@ -231,6 +250,7 @@ class Changes(unittest.TestCase):
             "parents": ["mine"],
             "trashed": False,
         }
+        self.assertEqual(change("top", **top_file), as_listed("top"))
         for why, c in (
             ("moved out", change("x", parents=["elsewhere"])),
             ("new, or moved in", change("new", parents=["sub"])),

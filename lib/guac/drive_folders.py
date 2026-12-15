@@ -43,7 +43,8 @@ class FolderIds:
     """A Drive folder as listed, to tell its changes from the rest of the account's."""
 
     inside: frozenset[str]  # the folder itself and every item under it
-    above: frozenset[str]  # the folders its path goes through, but My Drive itself
+    # The folders its path goes through, but My Drive itself: ID -> name and parents
+    above: dict[str, tuple[str, frozenset[str]]]
 
 
 def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None:
@@ -54,7 +55,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     changes carry the target's ID), an item listed only with its resource key, as rclone
     lists those, or too many items. give_up() is asked before each page: True ends it with
     CloudError."""
-    path_ids: list[str] = []  # each folder of the path, from the top
+    above: dict[str, tuple[str, frozenset[str]]] = {}
     parent = "root"
     for name in path.split("/") if path else []:
         found = [
@@ -62,17 +63,18 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             for item in _list(
                 ask,
                 f"'{parent}' in parents and name = '{_quoted(name)}'",
-                "id,name,mimeType,resourceKey",
+                "id,name,mimeType,parents,resourceKey",
                 give_up,
             )
             if item.get("name") == name
         ]
-        if len(found) != 1 or found[0].get("mimeType") != _FOLDER:
+        if len(found) != 1 or not _plain(found[0], _FOLDER):
             return None
         parent = found[0]["id"]
-        path_ids.append(parent)
-    if not path_ids:
+        above[parent] = (name, frozenset(found[0].get("parents") or ()))
+    if not above:
         return None  # My Drive itself: every change in it is under it
+    del above[parent]  # the folder itself is inside
     inside, todo = {parent}, [parent]
     while todo:
         group, todo = todo[:_GROUP], todo[_GROUP:]
@@ -95,7 +97,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
                 todo.append(item["id"])
         if len(inside) > MAX_IDS:
             return None
-    return FolderIds(frozenset(inside), frozenset(path_ids[:-1]))
+    return FolderIds(frozenset(inside), above)
 
 
 def since(ask: Ask, token: str, folder: FolderIds) -> str | None:
@@ -104,7 +106,7 @@ def since(ask: Ask, token: str, folder: FolderIds) -> str | None:
         "pageToken": token,
         "pageSize": "1000",
         "fields": "nextPageToken,newStartPageToken,"
-        "changes(changeType,fileId,removed,file(parents))",
+        "changes(changeType,fileId,removed,file(name,parents,trashed))",
         **FEED_SCOPE,
     }
     for _ in range(_CHANGE_PAGES):
@@ -128,8 +130,12 @@ def _touches(change: Any, folder: FolderIds) -> bool:
     if not isinstance(change, dict) or change.get("changeType") != "file":
         return True
     fid, removed, file = change.get("fileId"), change.get("removed"), change.get("file")
-    if not isinstance(fid, str) or fid in folder.inside or fid in folder.above:
+    if not isinstance(fid, str) or fid in folder.inside:
         return True
+    if fid in folder.above:
+        # Only a rename, a move or the bin changes what the path names. A child added
+        # beside the path, say, changes nothing of it
+        return removed is not False or _as_listed(file) != folder.above[fid]
     if removed is True:
         return False  # gone, or no longer shared: what it was, only its ID says
     if removed is not False or not isinstance(file, dict):
@@ -142,9 +148,23 @@ def _touches(change: Any, folder: FolderIds) -> bool:
     return not folder.inside.isdisjoint(parents)
 
 
-def _plain(item: dict[str, Any]) -> bool:
-    """Not a shortcut, nor listed only with its resource key (an old link-shared item)."""
-    return item.get("mimeType") != _SHORTCUT and not item.get("resourceKey")
+def _as_listed(file: Any) -> tuple[str, frozenset[str]] | None:
+    """A folder of the path, as listed: name and parents, out of the bin."""
+    if not isinstance(file, dict) or file.get("trashed") is not False:
+        return None
+    name, parents = file.get("name"), file.get("parents")
+    if not (isinstance(name, str) and isinstance(parents, list)):
+        return None
+    if not all(isinstance(p, str) for p in parents):
+        return None
+    return name, frozenset(parents)
+
+
+def _plain(item: dict[str, Any], mime: str | None = None) -> bool:
+    """Not a shortcut, nor listed only with its resource key (an old link-shared item);
+    of type mime, if given."""
+    kind = item.get("mimeType")
+    return kind != _SHORTCUT and not item.get("resourceKey") and mime in (None, kind)
 
 
 def _list(
