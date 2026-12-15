@@ -40,6 +40,7 @@ from .core import DaemonCore
 from .engine import EngineMixin
 from .mounts import MountsMixin
 from .periodic import PeriodicMixin
+from .probing import ProbingMixin
 from .state import StateMixin
 from .syncing import SyncingMixin
 from .watching import WatchingMixin
@@ -72,6 +73,7 @@ class Daemon(
     EngineMixin,
     MountsMixin,
     SyncingMixin,
+    ProbingMixin,
     WatchingMixin,
     PeriodicMixin,
     StateMixin,

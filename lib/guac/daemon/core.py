@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .. import __version__, config, filters, paths, providers, util
+from .. import __version__, cloud_changes, config, filters, paths, providers, util
 from ..inotify import Inotify
 from ..rc import RcClient, RcError
 from .common import CLIENT_LINE_LIMIT, Client, Drive, Folder, SyncWorker, _batch_result
@@ -35,6 +35,11 @@ class DaemonCore:
         )
         # Filesystem probes get their own pool: a hung FUSE stat must never starve rc calls
         self.fs_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="fs")
+        # Change checks with the clouds (probing.py), two at a time
+        self.cloud_pool = concurrent.futures.ThreadPoolExecutor(
+            2, thread_name_prefix="cloud"
+        )
+        self._cloud_accounts: dict[str, cloud_changes.Account] = {}
         self.engine: asyncio.subprocess.Process | None = None
         self.workers: dict[str, SyncWorker] = {}  # folder id -> rclone running its sync
         self.engine_state = "starting"

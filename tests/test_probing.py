@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Timed checks left out when neither the cloud nor this device changed (no rclone, no network).
+
+python3 tests/test_probing.py
+"""
+
+import asyncio
+import io
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+from email.message import Message
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.dont_write_bytecode = True
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "lib"))
+sys.path.insert(0, str(REPO))
+
+from guac import cloud_changes, config
+from guac.daemon import Folder
+from guac.daemon.probing import FULL_CHECK_MAX
+
+from tests.recovery_sandbox import MockedJobs
+
+
+class Feed:
+    """A drive's change feed, saying what each test wants."""
+
+    def __init__(self) -> None:
+        self.answer: object = "same"  # "same", "changed", or an exception to raise
+        self.calls: list[str] = []  # take, probe, and the syncs, in order
+        self.gate: threading.Event | None = None  # a probe hangs until it is set
+        self.taken = 0
+
+    def take(self, path: str) -> str:
+        self.calls.append("take")
+        self.taken += 1
+        return f"c{self.taken}"
+
+    def probe(self, cursor: str) -> str | None:
+        self.calls.append("probe")
+        if self.gate is not None:
+            self.gate.wait(10)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return None if self.answer == "changed" else cursor + "+"
+
+
+class Probing(MockedJobs):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.feed = Feed()
+        self.d._cloud_account = Mock(return_value=self.feed)
+        self.d.engine_state = "running"
+
+        async def rc(method: str, params: dict, **kw: object) -> dict:
+            if method == "sync/bisync":
+                self.feed.calls.append(f"bisync {Path(params['path2']).name}")
+            return {"jobid": 1}
+
+        self.rc_mock.side_effect = rc
+        await self.ready(self.f)
+
+    async def ready(self, f: Folder) -> None:
+        """f fully watched, after a full sync that succeeded: its next check may be left out."""
+        f.watching = f.watch_complete = True
+        f.watched_since = time.time() - 60
+        f.next_due = 0
+        self.d._forget_cursor(f)
+        await self.passes()
+        self.assertTrue(f.job_id, "the sync started")
+        await self.d._finish_sync(f, {"success": True})
+
+    async def passes(self) -> None:
+        """Scheduler passes, each waiting for what it asked the cloud, until none asks."""
+        for _ in range(5):
+            await self.d._start_due_folders()
+            if not self.d._tasks:
+                return
+            await asyncio.gather(*self.d._tasks)
+
+    def syncs(self) -> int:
+        return sum(c.startswith("bisync") for c in self.feed.calls)
+
+    def probes(self) -> int:
+        return self.feed.calls.count("probe")
+
+    async def check(self, f: Folder | None = None) -> bool:
+        """f's timer is up: whether a sync ran (and succeeded)."""
+        f = f or self.f
+        before = self.syncs()
+        f.next_due = min(f.next_due, time.time() - 1)
+        await self.passes()
+        if self.syncs() == before:
+            return False
+        await self.d._finish_sync(f, {"success": True})
+        return True
+
+    async def assert_skipped(self) -> None:
+        self.assertFalse(await self.check(), "nothing changed: no sync")
+
+    async def assert_runs_without_asking(self) -> None:
+        probes = self.probes()
+        self.assertTrue(await self.check(), "a full check")
+        self.assertEqual(self.probes(), probes, "decided without the cloud")
+
+
+class Skipping(Probing):
+    async def test_a_quiet_check_is_skipped(self) -> None:
+        full = self.f.full_sync_at
+        with self.assertLogs("guac", "INFO") as logs:
+            await self.assert_skipped()
+        now = time.time()
+        self.assertEqual(self.probes(), 1)
+        self.assertGreater(self.f.next_due, now + 5 * 60 - 5, "the timer starts again")
+        self.assertIn(
+            "sync a: no changes in the cloud or on this device, check skipped",
+            "\n".join(logs.output),
+        )
+        # The panel shows a check just now; the full listing is still the old one
+        self.assertAlmostEqual(self.state()["lastSync"], now, delta=2)
+        self.assertEqual(self.state()["state"], "synced")
+        self.assertEqual(self.f.full_sync_at, full)
+        self.assertEqual(self.f.cursor and self.f.cursor.value, "c1+", "moved on")
+        await self.assert_skipped()
+
+    async def test_a_change_in_the_cloud_or_no_answer_runs_the_check(self) -> None:
+        for answer in (
+            "changed",
+            cloud_changes.CloudError("HTTP 409"),
+            RuntimeError("anything else"),
+        ):
+            with self.subTest(answer=answer):
+                await self.ready(self.f)
+                await self.assert_skipped()
+                self.feed.answer = answer
+                self.assertTrue(await self.check())
+                # A cloud that couldn't answer isn't asked for a cursor before the sync
+                calls = ["probe", "take", "bisync a"]
+                if answer != "changed":
+                    calls.remove("take")
+                self.assertEqual(self.feed.calls[-len(calls) :], calls)
+                self.feed.answer = "same"
+
+    async def test_a_probe_that_hangs_runs_the_check(self) -> None:
+        self.feed.gate = threading.Event()
+        try:
+            with (
+                patch("guac.daemon.probing.CLOUD_TIMEOUT", 0.2),
+                self.assertLogs("guac", "INFO") as logs,
+            ):
+                self.assertTrue(await self.check())
+        finally:
+            self.feed.gate.set()
+        self.assertIn("no answer in 0 s", "\n".join(logs.output))
+
+    async def test_a_local_edit_runs_the_check_without_asking(self) -> None:
+        await self.assert_skipped()
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        await self.assert_runs_without_asking()
+        await self.assert_skipped()
+
+    async def test_a_folder_not_fully_watched_runs_its_check(self) -> None:
+        def unwatched(f: Folder) -> None:
+            f.watching = False
+
+        def incomplete(f: Folder) -> None:
+            f.watch_complete = False
+
+        def pending(f: Folder) -> None:
+            f.watch_pending = 1
+
+        def gap_since_the_sync(f: Folder) -> None:
+            f.watched_since = time.time()
+
+        for flip in (unwatched, incomplete, pending, gap_since_the_sync):
+            with self.subTest(flip=flip.__name__):
+                await self.ready(self.f)
+                await self.assert_skipped()
+                flip(self.f)
+                self.f.watched_since = (
+                    self.f.watched_since if flip is gap_since_the_sync else 0
+                )
+                await self.assert_runs_without_asking()
+
+    async def test_a_lost_cursor_runs_the_check(self) -> None:
+        async def failed_sync() -> None:
+            self.d._mark_folder_dirty(self.f, time.time() - 60)
+            self.f.next_due = 0
+            await self.passes()
+            await self.d._finish_sync(self.f, self.failed_job("x"))
+            # Only the cursor is missing now
+            self.f.retry_at = self.f.backoff = 0
+            self.f.error = self.f.error_kind = ""
+            self.f.dirty_since, self.f.dirty_during_run = 0, False
+
+        async def resync_pending() -> None:
+            self.f.resync_reason = "manual"
+
+        async def filters_changed() -> None:
+            since = self.f.watched_since
+            self.d._filters_changed(self.f)
+            # Rewatched at once: only the cursor is missing
+            self.f.watch_complete, self.f.watched_since = True, since
+
+        for lose in (failed_sync, resync_pending, filters_changed):
+            with self.subTest(lose=lose.__name__):
+                await self.assert_skipped()
+                await lose()
+                await self.assert_runs_without_asking()
+        await self.assert_skipped()
+
+    async def test_a_restarted_daemon_checks_in_full_first(self) -> None:
+        d = self.new_daemon()
+        d._cloud_account = Mock(return_value=self.feed)
+        d.rc = self.rc_mock
+        d._start_worker = AsyncMock(return_value=SimpleNamespace(rcc=None))
+        d._stop_worker = AsyncMock()
+        self.d, self.f = d, d.folders["a"]
+        self.f.initialized, self.f.watching, self.f.watch_complete = True, True, True
+        self.f.watched_since = time.time() - 60
+        d.engine_state = "running"
+        await self.assert_runs_without_asking()
+        await self.assert_skipped()
+
+    async def test_a_full_check_at_least_every_six_hours(self) -> None:
+        now = [time.time()]
+        start = now[0]
+        with patch("time.time", lambda: now[0]):
+            await self.ready(self.f)
+            full = self.f.full_sync_at
+            skipped = 0
+            while not await self.check() and skipped < 100:
+                self.assertEqual(self.f.full_sync_at, full)
+                self.assertEqual(self.f.last_sync, now[0])
+                skipped += 1
+                now[0] += 10 * 60
+        self.assertEqual(now[0] - start, FULL_CHECK_MAX)
+        self.assertEqual(skipped, FULL_CHECK_MAX // 600)
+        self.assertEqual(self.f.full_sync_at, now[0])
+
+    async def test_the_cursor_comes_before_the_sync_and_goes_if_it_fails(self) -> None:
+        self.assertEqual(self.feed.calls, ["take", "bisync a"])
+        await self.assert_skipped()
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        self.f.next_due = 0
+        await self.passes()
+        self.assertEqual(self.feed.calls[-2:], ["take", "bisync a"])
+        self.assertEqual(self.f.run_cursor and self.f.run_cursor.value, "c2")
+        self.assertIsNone(self.f.cursor, "not trusted until the sync succeeds")
+        await self.d._finish_sync(self.f, self.failed_job("x"))
+        self.assertIsNone(self.f.cursor)
+        self.assertIsNone(self.f.run_cursor)
+        # Its retry doesn't wait on the cloud first: that may well be what failed
+        self.f.retry_at, self.f.last_event = 0, time.time() - 60
+        await self.passes()
+        self.assertEqual(self.feed.calls[-2:], ["bisync a", "bisync a"])
+
+    async def test_a_sync_asked_for_never_skips(self) -> None:
+        await self.assert_skipped()
+        await self.d.cmd_sync_now({"id": "a"})
+        await self.assert_runs_without_asking()
+        await self.assert_skipped()
+        # Asked while a sync runs: that one may have looked before what the user means
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        await self.passes()
+        self.assertTrue(self.f.job_id)
+        await self.d.cmd_sync_now({"id": "a"})
+        await self.d._finish_sync(self.f, {"success": True})
+        await self.assert_runs_without_asking()
+
+
+class Scheduler(Probing):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        other = self.root / "other"
+        other.mkdir()
+        cfg = config.load()
+        cfg["remotes"]["Cloud"]["folders"].append(
+            {"id": "b", "path": "b", "local": str(other)}
+        )
+        config.save(cfg)
+        self.d.cfg = config.load()
+        self.d._rebuild_folders()
+        self.b = self.d.folders["b"]
+        self.b.initialized, self.b.filters_md5 = True, self.f.filters_md5
+        await self.ready(self.b)
+        self.feed.gate = threading.Event()
+        self.addCleanup(self.feed.gate.set)
+
+    async def test_a_hanging_probe_holds_up_no_other_folder(self) -> None:
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        self.assertEqual(self.f.asking_cloud, "probe")
+        await self.d._start_due_folders()
+        self.assertEqual(len(self.d._tasks), 1, "asked once at a time")
+        self.d._mark_folder_dirty(self.b, time.time() - 60)
+        started = time.monotonic()
+        while not self.b.job_id and time.monotonic() - started < 3:
+            await self.d._start_due_folders()
+            await asyncio.sleep(0.02)
+        self.assertTrue(self.b.job_id, "b's edit syncs while a's probe hangs")
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(self.f.asking_cloud, "probe")
+        assert self.feed.gate is not None
+        self.feed.gate.set()
+        await asyncio.gather(*self.d._tasks)
+
+    async def probing(self) -> None:
+        """a's timer is up, and its probe is under way: it hangs until the gate opens."""
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        self.assertEqual(self.f.asking_cloud, "probe")
+        while "probe" not in self.feed.calls[-1:]:
+            await asyncio.sleep(0.01)
+
+    async def test_a_sync_asked_for_while_the_cloud_is_asked_runs(self) -> None:
+        await self.probing()
+        await self.d.cmd_sync_now({"id": "a"})
+        assert self.feed.gate is not None
+        self.feed.gate.set()
+        with self.assertNoLogs("guac", "INFO"):
+            await asyncio.gather(*self.d._tasks)
+        await self.passes()
+        self.assertEqual(self.feed.calls[-3:], ["probe", "take", "bisync a"])
+
+    async def test_a_folder_removed_while_the_cloud_is_asked(self) -> None:
+        await self.probing()
+        cfg = config.load()
+        cfg["remotes"]["Cloud"]["folders"] = [
+            spec for spec in cfg["remotes"]["Cloud"]["folders"] if spec["id"] != "a"
+        ]
+        config.save(cfg)
+        self.d.cfg = config.load()
+        self.d._rebuild_folders()
+        assert self.feed.gate is not None
+        self.feed.gate.set()
+        with self.assertNoLogs("guac", "INFO"):
+            await asyncio.gather(*self.d._tasks)
+        self.assertEqual(self.feed.calls[-1], "probe", "nothing more asked")
+
+    async def test_a_folder_that_changed_while_asked_is_not_skipped(self) -> None:
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        self.assertEqual(self.f.asking_cloud, "probe")
+        self.d._mark_folder_dirty(self.f, time.time() - 60)
+        assert self.feed.gate is not None
+        self.feed.gate.set()
+        await asyncio.gather(*self.d._tasks)
+        self.assertLess(self.f.next_due, time.time(), "not pushed back")
+        await self.passes()
+        self.assertEqual(self.feed.calls[-3:], ["probe", "take", "bisync a"])
+
+
+class Secrets(Probing):
+    async def test_no_token_in_the_log(self) -> None:
+        conf = self.root / "secret.conf"
+        token = {
+            "access_token": "ACCESS-sekrit",
+            "refresh_token": "REFRESH-sekrit",
+            "expiry": "2001-01-01T00:00:00Z",
+        }
+        conf.write_text(
+            "[Cloud]\ntype = drive\nclient_id = id\nclient_secret = SECRET-sekrit\n"
+            f"token = {json.dumps(token)}\n"
+        )
+        del self.d._cloud_account
+        self.d.rclone_config_path = str(conf)
+        self.d.remotes["Cloud"]["type"] = "drive"
+
+        def cloud(req: Any, timeout: float = 0) -> io.BytesIO:
+            if "token" in req.full_url:
+                return io.BytesIO(
+                    b'{"access_token": "FRESH-sekrit", "expires_in": 3600}'
+                )
+            if "startPageToken" in req.full_url:
+                return io.BytesIO(b'{"startPageToken": "7"}')
+            body = io.BytesIO(b'{"error": "FRESH-sekrit REFRESH-sekrit"}')
+            raise urllib.error.HTTPError(req.full_url, 401, "no", Message(), body)
+
+        with (
+            patch("urllib.request.urlopen", cloud),
+            self.assertLogs("guac", "DEBUG") as logs,
+        ):
+            await self.ready(self.f)
+            self.assertTrue(await self.check())
+        text = "\n".join(logs.output)
+        self.assertIn("HTTP 401", text)
+        self.assertNotIn("sekrit", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

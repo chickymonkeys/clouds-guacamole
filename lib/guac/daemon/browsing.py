@@ -286,6 +286,7 @@ class BrowsingMixin(DaemonCore):
         waiting for local edits to settle."""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
         f.error = f.error_kind = ""
+        self._forget_cursor(f)
         self._skip_settling(f)
         self._ensure_watching(f)
 
@@ -489,6 +490,7 @@ class BrowsingMixin(DaemonCore):
             f.force_next = False
         f.attention = f.attention_code = f.error = f.error_kind = ""
         f.retry_at, f.backoff, f.next_due = 0, 0, 0
+        self._forget_cursor(f)
         self._skip_settling(f)
         self._persist_folder(f)
         self.wake()
