@@ -16,7 +16,7 @@ import urllib.error
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.dont_write_bytecode = True
@@ -24,11 +24,13 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
-from guac import cloud_changes, config
+from guac import cloud_changes, config, filters
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
+from guac.inotify import IN_CLOSE_WRITE, Event, Inotify
 
 from tests.recovery_sandbox import MockedJobs
+from tests.test_watching import FakeInotify
 
 
 class Feed:
@@ -276,6 +278,50 @@ class Skipping(Probing):
         await self.d.cmd_sync_now({"id": "a"})
         await self.d._finish_sync(self.f, {"success": True})
         await self.assert_runs_without_asking()
+
+
+class LocalChanges(Probing):
+    """What inotify reports, as a folder's own rules see it."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.ino = FakeInotify()
+        self.d.inotify = cast(Inotify, self.ino)
+        self.d._wd[7] = (self.f.id, self.f.local)
+
+    def event(self, name: str, mask: int = IN_CLOSE_WRITE) -> None:
+        (self.local / name).write_text("edited")
+        self.ino.events.append(Event(7, mask, 0, name))
+        self.d._on_inotify()
+        if self.f.dirty_since:  # settled, as if a minute ago
+            self.f.dirty_since = self.f.last_event = time.time() - 60
+
+    async def test_a_temp_name_the_folder_syncs_runs_the_check(self) -> None:
+        # Its own list replaces filters.txt: *.tmp syncs there
+        self.f.excludes = ["node_modules"]
+        self.f.filters_md5 = filters.digest(self.d._filters_of(self.f)[1])
+        await self.assert_skipped()
+        self.assertFalse(self.d._matcher(self.f).ignored("draft.tmp"))
+        self.event("draft.tmp")
+        self.assertFalse(self.f.dirty_since, "a temp name still wakes nothing")
+        self.assertTrue(await self.check())
+
+    async def test_a_temp_name_the_global_filters_sync_runs_the_check(self) -> None:
+        await self.assert_skipped()
+        self.assertFalse(self.d._matcher(self.f).ignored("x.kate-swp"))
+        self.event("x.kate-swp")
+        self.assertTrue(await self.check())
+
+    async def test_a_name_never_synced_changes_nothing(self) -> None:
+        self.assertTrue(self.d._matcher(self.f).ignored("x.tmp"))
+        self.event("x.tmp")
+        await self.assert_skipped()
+
+    async def test_an_edit_runs_the_check(self) -> None:
+        await self.assert_skipped()
+        self.event("draft.md")
+        self.assertTrue(self.f.dirty_since)
+        self.assertTrue(await self.check())
 
 
 class Scheduler(Probing):

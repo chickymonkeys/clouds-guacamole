@@ -93,6 +93,16 @@ class FullyWatched(MockedJobs):
                 self.assertFalse(self.f.watch_complete)
                 self.assertEqual(self.f.watched_since, 0)
 
+    async def test_a_trash_folder_is_watched_when_it_syncs(self) -> None:
+        trash = self.local / ".Trash-1000" / "files"
+        trash.mkdir(parents=True)
+        await self.watch()
+        self.assertNotIn(str(trash), self.ino.wds, "filters.txt leaves it out")
+        self.f.excludes = ["node_modules"]  # its own list: the trash syncs
+        await self.watch()
+        self.assertIn(str(trash), self.ino.wds)
+        self.assertTrue(self.f.watched_since)
+
     async def test_a_directory_gone_since_needs_no_watch(self) -> None:
         self.ino.refuse = {str(self.local / "c"): errno.ENOENT}
         await self.watch()

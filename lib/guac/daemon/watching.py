@@ -202,14 +202,16 @@ class WatchingMixin(DaemonCore):
                 continue
             if f is None:
                 continue
-            # A directory named like a temp file still syncs, and needs its watch
-            if ev.name and not ev.mask & IN_ISDIR and _IGNORED_EVENT_RE.match(ev.name):
-                continue
-            # Never-synced files and folders never wake the syncer either
+            # Never-synced files and folders never wake the syncer
             if ev.name and self._matcher(f).ignored(
                 _relative(os.path.join(dirpath, ev.name), f.local),
                 bool(ev.mask & IN_ISDIR),
             ):
+                continue
+            if ev.name and not ev.mask & IN_ISDIR and _IGNORED_EVENT_RE.match(ev.name):
+                # An editor's temp file doesn't wake it either. Its own rules may sync it
+                # though: the next check must not be skipped past it
+                self._forget_cursor(f)
                 continue
             if ev.mask & IN_ISDIR and ev.mask & (IN_CREATE | IN_MOVED_TO):
                 self._watch_tree(f, os.path.join(dirpath, ev.name))

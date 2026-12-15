@@ -83,10 +83,8 @@ def _child_dirs(d: str, skip: Callable[[str], bool] | None) -> tuple[list[str], 
         with os.scandir(d) as it:
             for entry in it:
                 try:
-                    if (
-                        entry.is_dir(follow_symlinks=False)
-                        and not entry.name.startswith(".Trash-")
-                        and (skip is None or not skip(entry.path))
+                    if entry.is_dir(follow_symlinks=False) and (
+                        skip is None or not skip(entry.path)
                     ):
                         children.append(entry.path)
                 except OSError:

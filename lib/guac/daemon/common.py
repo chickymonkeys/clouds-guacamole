@@ -47,7 +47,8 @@ MAX_BROWSE_ENTRIES = 2000
 CLIENT_LINE_LIMIT = 1 << 20
 CLIENT_MAX_BUFFER = 8 << 20
 
-# Editor and download temp files: never worth waking the syncer for (they are filtered from sync too)
+# Editor and download temp files: never worth waking the syncer for. The default filters leave
+# them out of sync, but a folder's own rules may not
 _IGNORED_EVENT_NAMES = [
     ".~lock.*#",
     "~$*",
