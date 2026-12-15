@@ -76,6 +76,28 @@ def _list_dirs(path: str, limit: int) -> list[str]:
     return sorted(names, key=str.lower)
 
 
+def _child_dirs(d: str, skip: Callable[[str], bool] | None) -> tuple[list[str], bool]:
+    """d's subdirectories to watch, and whether d could be read in full (gone counts)."""
+    children, read = [], True
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                try:
+                    if (
+                        entry.is_dir(follow_symlinks=False)
+                        and not entry.name.startswith(".Trash-")
+                        and (skip is None or not skip(entry.path))
+                    ):
+                        children.append(entry.path)
+                except OSError:
+                    read = False
+    except FileNotFoundError:
+        pass  # gone meanwhile: nothing left to watch
+    except OSError:
+        read = False
+    return children, read
+
+
 def _collect_dirs(
     top: str, limit: int, skip: Callable[[str], bool] | None = None
 ) -> tuple[list[str], bool]:
@@ -86,23 +108,22 @@ def _collect_dirs(
     while stack and len(found) < limit:
         d = stack.pop()
         found.append(d)
-        try:
-            with os.scandir(d) as it:
-                for entry in it:
-                    try:
-                        if (
-                            entry.is_dir(follow_symlinks=False)
-                            and not entry.name.startswith(".Trash-")
-                            and (skip is None or not skip(entry.path))
-                        ):
-                            stack.append(entry.path)
-                    except OSError:
-                        complete = False
-        except FileNotFoundError:
-            continue  # gone meanwhile: nothing left to watch
-        except OSError:
-            complete = False
+        children, read = _child_dirs(d, skip)
+        stack.extend(children)
+        complete = complete and read
     return found, complete and not stack
+
+
+def _new_child_dirs(
+    dirs: list[str], known: frozenset[str], skip: Callable[[str], bool] | None
+) -> tuple[list[str], bool]:
+    """Subdirectories of dirs not in known, and whether every one of dirs could be read."""
+    new, complete = [], True
+    for d in dirs:
+        children, read = _child_dirs(d, skip)
+        new += [c for c in children if c not in known]
+        complete = complete and read
+    return new, complete
 
 
 def _relative(path: str, top: str) -> str:

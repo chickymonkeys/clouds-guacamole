@@ -42,10 +42,14 @@ class FakeInotify:
         self.refuse: dict[str, int] = {}  # path: errno
         self.wds: dict[str, int] = {}
         self.events: list[Event] = []
+        # path: directories made in it after it was listed, before its watch came
+        self.made_meanwhile: dict[str, list[Path]] = {}
 
     def add_watch(self, path: str) -> int:
         if path in self.refuse:
             raise OSError(self.refuse[path], os.strerror(self.refuse[path]))
+        for d in self.made_meanwhile.pop(path, []):
+            d.mkdir(parents=True)
         return self.wds.setdefault(path, len(self.wds) + 1)
 
     def rm_watch(self, wd: int) -> None:
@@ -127,6 +131,36 @@ class FullyWatched(MockedJobs):
         await self.finish({"success": True})
         await asyncio.gather(*self.d._tasks)
         self.assertTrue(self.f.watched_since)
+
+    async def test_a_tree_copied_in_while_it_is_watched_is_watched_in_full(
+        self,
+    ) -> None:
+        # Made before their parents' watches came: no event tells of them
+        late = self.local / "a" / "b" / "late"
+        self.ino.made_meanwhile = {
+            str(self.local / "a" / "b"): [late / "deeper" / "deepest"],
+            str(self.local / "c"): [self.local / "c" / "also"],
+        }
+        await self.watch()
+        for d in (
+            late,
+            late / "deeper",
+            late / "deeper" / "deepest",
+            self.local / "c/also",
+        ):
+            self.assertIn(str(d), self.ino.wds)
+        self.assertTrue(self.f.watched_since)
+        self.assertTrue(self.f.dirty_since, "what is in them syncs")
+        # And when a new directory's own watch comes after what was put in it
+        self.ino.made_meanwhile = {str(self.local / "new"): [self.local / "new/sub"]}
+        (self.local / "new").mkdir()
+        self.event(str(self.local), IN_CREATE | IN_ISDIR, "new")
+        await asyncio.gather(*self.d._tasks)
+        self.assertIn(str(self.local / "new/sub"), self.ino.wds)
+
+    async def test_an_ordinary_watch_marks_nothing_changed(self) -> None:
+        await self.watch()
+        self.assertFalse(self.f.dirty_since)
 
     async def test_a_new_directory_named_like_a_temp_file_is_watched(self) -> None:
         await self.watch()

@@ -20,7 +20,7 @@ from ..inotify import (
 )
 from .common import _IGNORED_EVENT_RE, MAX_WATCH_DIRS, Folder
 from .core import DaemonCore
-from .fsops import _collect_dirs, _relative
+from .fsops import _collect_dirs, _new_child_dirs, _relative
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -92,38 +92,67 @@ class WatchingMixin(DaemonCore):
         if self.inotify is None:
             f.watch_error = "File watching is unavailable; syncing on a timer only"
             return False
+        inotify, matcher, local = self.inotify, self._matcher(f), f.local
+
+        def skip(d: str) -> bool:
+            return matcher.ignored(_relative(d, local), True)
+
         try:
-            matcher, local = self._matcher(f), f.local
             dirs, complete = await self.fs(
-                _collect_dirs,
-                top,
-                MAX_WATCH_DIRS,
-                lambda d: matcher.ignored(_relative(d, local), True),
-                timeout=120,
+                _collect_dirs, top, MAX_WATCH_DIRS, skip, timeout=120
             )
         except (asyncio.TimeoutError, OSError):
             return False
+        known = set(dirs)
+        while dirs:
+            complete = self._add_dir_watches(f, inotify, dirs) and complete
+            if self.folders.get(f.id) is not f:
+                return False
+            if f.watch_error:
+                complete = False
+                break
+            # One made inside a directory before its watch came sent no event: look again at
+            # those just watched until nothing new turns up, as in a tree copied in
+            try:
+                dirs, read = await self.fs(
+                    _new_child_dirs, dirs, frozenset(known), skip, timeout=120
+                )
+            except (asyncio.TimeoutError, OSError):
+                complete = False
+                break
+            complete = complete and read
+            if len(known) + len(dirs) > MAX_WATCH_DIRS:
+                complete = False
+                break
+            if dirs:
+                known.update(dirs)
+                self._mark_folder_dirty(f, time.time())
+                self.wake()
+        was = f.watching
+        f.watching = bool(self._folder_wds.get(f.id))
+        if f.watching != was:
+            self.mark()
+        return complete
+
+    def _add_dir_watches(self, f: Folder, inotify: Inotify, dirs: list[str]) -> bool:
+        """Whether each of dirs now has a watch."""
         wds = self._folder_wds.setdefault(f.id, set())
+        complete = True
         for d in dirs:
             if self.folders.get(f.id) is not f:
                 return False
             try:
-                wd = self.inotify.add_watch(d)
+                wd = inotify.add_watch(d)
             except OSError as e:
                 if e.errno == errno.ENOSPC:
                     f.watch_error = "Too many folders to watch (raise fs.inotify.max_user_watches); syncing on a timer"
                     self.mark()
-                    complete = False
-                    break
+                    return False
                 # One deleted since was seen going by its parent's watch
                 complete = complete and e.errno == errno.ENOENT
                 continue
             self._wd[wd] = (f.id, d)
             wds.add(wd)
-        was = f.watching
-        f.watching = bool(wds)
-        if f.watching != was:
-            self.mark()
         return complete
 
     def _unwatch_folder(self, fid: str) -> None:
