@@ -206,6 +206,9 @@ class ProbingMixin(DaemonCore):
                 if unwanted():
                     return None
             ids = listing.result()
+            # Edited in its last wait: what the sync uploads now isn't listed
+            if unwanted():
+                return None
             if ids is None:  # a shortcut, a name not unique: not for hours, either
                 f.list_again_at = time.time() + FULL_CHECK_MAX
         except Exception as e:  # noqa: BLE001 - whatever it was, the sync runs

@@ -699,6 +699,17 @@ class DriveIds(Probing):
         cursor = self.f.cursor
         self.assertEqual(cursor and (cursor.value, cursor.ids), ("c2", None))
 
+    async def test_an_edit_as_the_listing_ends_drops_it_too(self) -> None:
+        def edited_meanwhile(give_up: Any) -> object:
+            self.f.dirty_since = time.time()  # in the last wait for the listing
+            return IDS
+
+        self.feed.listing = edited_meanwhile
+        await self.listing_started()
+        await asyncio.gather(*self.d._tasks)
+        cursor = self.f.next_cursor
+        self.assertEqual(cursor and (cursor.value, cursor.ids), ("c2", None))
+
     async def test_a_listing_of_no_use_is_not_asked_again_for_a_while(self) -> None:
         def offline(give_up: Any) -> object:
             raise cloud_changes.CloudError("network")
