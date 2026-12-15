@@ -128,7 +128,9 @@ class ProbingMixin(DaemonCore):
         if not new:
             return False
         if not await self._watched_here(f):
-            f.cursor = None  # the watches vouch for nothing there: the check runs in full
+            f.cursor = (
+                None  # the watches vouch for nothing there: the check runs in full
+            )
             return False
         now = time.time()
         # Anything may have happened while it waited: an edit, a sync asked for, removal

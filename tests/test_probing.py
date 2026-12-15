@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
-from guac import cloud_changes, config, filters
+from guac import cloud_changes, config, filters, util
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
 from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, Event, Inotify
@@ -70,6 +70,11 @@ class Probing(MockedJobs):
             return {"jobid": 1}
 
         self.rc_mock.side_effect = rc
+        # Whatever the test machine's own filesystems: the folders are on a local one
+        self.mounts = {"/": {"fstype": "ext4", "source": "/dev/sda1"}}
+        mounts = patch.object(util, "read_mountinfo", lambda: dict(self.mounts))
+        mounts.start()
+        self.addCleanup(mounts.stop)
         await self.ready(self.f)
 
     @staticmethod
@@ -356,6 +361,26 @@ class LocalChanges(Probing):
         self.local.mkdir()
         (self.local / "new.md").write_text("unseen")
         self.assertTrue(await self.check())
+
+    async def test_a_folder_inotify_cannot_vouch_for_runs_the_check(self) -> None:
+        root = str(self.root.resolve())
+        for kind, mounts in (
+            ("network", {root: {"fstype": "nfs4", "source": "server:/x"}}),
+            ("fuse", {root: {"fstype": "fuse.sshfs", "source": "host:"}}),
+            (
+                "mounted inside",
+                {f"{root}/local/sub": {"fstype": "ext4", "source": "x"}},
+            ),
+            ("unknown", {}),
+        ):
+            with self.subTest(kind=kind):
+                await self.ready(self.f)
+                await self.assert_skipped()
+                self.mounts = {"/": {"fstype": "ext4", "source": "x"}, **mounts}
+                if kind == "unknown":
+                    self.mounts = {}
+                self.assertTrue(await self.check())
+                self.mounts = {"/": {"fstype": "ext4", "source": "x"}}
 
     async def test_an_edit_runs_the_check(self) -> None:
         await self.assert_skipped()
