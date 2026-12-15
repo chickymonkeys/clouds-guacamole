@@ -16,6 +16,9 @@ Anything that left the folder between the token and the listing, the sync after 
 An item that came after the listing, and left before the next probe, reads as no change: what
 vouches for it is the daemon's, not this module's. If the sync saw it, it wrote it here, and
 that write forgets the cursor (probing, watching): bisync's own writes must stay watched.
+And the listing is taken to be up to date, as bisync's own is: a folder made just before the
+token that files.list didn't show yet would be missed, and what is written into it after read
+as no change until the 6-hour full check. No such lag was seen (none in two live checks).
 """
 
 import urllib.parse
