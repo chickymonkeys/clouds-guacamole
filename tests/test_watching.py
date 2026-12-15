@@ -223,6 +223,15 @@ class FullyWatched(MockedJobs):
         self.assertEqual(self.f.watched_since, 0)
         self.assertFalse(self.f.watch_complete)
 
+    async def test_writes_asked_for_already_take_no_second_walk(self) -> None:
+        await self.watch()
+        self.d._watch_modify(self.f, True)
+        since = self.f.modify_since
+        with patch.object(self.ino, "add_watch", wraps=self.ino.add_watch) as add:
+            self.d._watch_modify(self.f, True)
+        add.assert_not_called()
+        self.assertEqual(self.f.modify_since, since, "still since every watch asks")
+
     async def test_a_failed_read_counts_as_lost_events(self) -> None:
         await self.watch()
 

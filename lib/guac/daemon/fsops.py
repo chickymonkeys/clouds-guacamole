@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from .. import config, paths, util
@@ -113,7 +114,7 @@ def _collect_dirs(
 
 
 def _new_child_dirs(
-    dirs: list[str], known: frozenset[str], skip: Callable[[str], bool] | None
+    dirs: list[str], known: AbstractSet[str], skip: Callable[[str], bool] | None
 ) -> tuple[list[str], bool]:
     """Subdirectories of dirs not in known, and whether every one of dirs could be read."""
     new, complete = [], True

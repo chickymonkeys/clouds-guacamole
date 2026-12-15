@@ -104,28 +104,31 @@ class WatchingMixin(DaemonCore):
 
         def walk() -> tuple[tuple[int, int] | None, list[str], bool]:
             local_id = _local_id(top) if whole else None
-            return local_id, *_collect_dirs(top, MAX_WATCH_DIRS, skip)
+            dirs, complete = _collect_dirs(top, MAX_WATCH_DIRS, skip)
+            return local_id, dirs, complete
 
         try:
             local_id, dirs, complete = await self.fs(walk, timeout=120)
         except (asyncio.TimeoutError, OSError):
-            f.local_id = None if whole else f.local_id
+            if whole:
+                f.local_id = None
             return False
         if whole:
             f.local_id = local_id
         known = set(dirs)
         while dirs:
-            complete = self._add_dir_watches(f, inotify, dirs) and complete
             if self.folders.get(f.id) is not f:
-                return False
+                return False  # removed while the walk was out
+            complete = self._add_dir_watches(f, inotify, dirs) and complete
             if f.watch_error:
                 complete = False
                 break
             # One made inside a directory before its watch came sent no event: look again at
             # those just watched until nothing new turns up, as in a tree copied in
             try:
+                # known changes only once this is back: the thread may read it as it is
                 dirs, read = await self.fs(
-                    _new_child_dirs, dirs, frozenset(known), skip, timeout=120
+                    _new_child_dirs, dirs, known, skip, timeout=120
                 )
             except (asyncio.TimeoutError, OSError):
                 complete = False
@@ -149,8 +152,6 @@ class WatchingMixin(DaemonCore):
         wds = self._folder_wds.setdefault(f.id, set())
         complete = True
         for d in dirs:
-            if self.folders.get(f.id) is not f:
-                return False
             try:
                 wd = inotify.add_watch(
                     d, WATCH_MASK | (IN_MODIFY if f.modify_since else 0)
@@ -171,7 +172,10 @@ class WatchingMixin(DaemonCore):
         """Have every watch of f report IN_MODIFY (a write, before the file is closed), or
         stop. Wanted only while f holds a cloud cursor, which the first write forgets: else
         every write() would wake guacd. Adding a watch again changes its mask in place,
-        losing no event. A path gone, or now another directory, means not every watch asks."""
+        losing no event. A path gone, or now another directory, means not every watch asks.
+        modify_since set means every watch asks already, new ones included: nothing to do."""
+        if on and f.modify_since:
+            return
         f.modify_since = 0.0
         if self.inotify is None:
             return
