@@ -380,7 +380,7 @@ class Drive(Base):
 
 class DriveFolder(Base):
     """One folder's changes on Drive: listed and read with the account's own token
-    (drive_folders holds the rest)."""
+    (drive_changes holds the rest)."""
 
     def test_listed_and_read_for_one_folder(self) -> None:
         acct = self.write("drive")

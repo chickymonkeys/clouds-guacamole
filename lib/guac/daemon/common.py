@@ -15,7 +15,7 @@ from .. import util
 from ..rc import RcClient, RcError
 
 if TYPE_CHECKING:
-    from ..drive_folders import FolderIds
+    from ..drive_changes import FolderIds
 
 log = logging.getLogger("guac")
 

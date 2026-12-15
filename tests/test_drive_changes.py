@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""One Drive folder's changes told from the rest of the account's (no network).
+"""Drive's change feed, for the account or one folder told from the rest (no network).
 
-python3 tests/test_drive_folders.py
+python3 tests/test_drive_changes.py
 """
 
 import sys
@@ -13,11 +13,11 @@ from typing import Any
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from guac import drive_folders
+from guac import drive_changes
 from guac.cloud_api import GET, CloudError
-from guac.drive_folders import FolderIds, listed, since, start
+from guac.drive_changes import FolderIds, listed, since, start
 
-FOLDER, SHORTCUT = drive_folders._FOLDER, drive_folders._SHORTCUT
+FOLDER, SHORTCUT = drive_changes._FOLDER, drive_changes._SHORTCUT
 # The folders of the path, as listed: f is in Mine/top, My Drive's ID being "root-id"
 ABOVE = {"top": ("top", frozenset({"mine"})), "mine": ("Mine", frozenset({"root-id"}))}
 NAMES = frozenset({("root-id", "mine"), ("mine", "top"), ("top", "f")})

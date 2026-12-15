@@ -2,8 +2,8 @@
 
 rclone offers no change feed (no rc command, no backend command), so this calls the providers'
 own change APIs with the remote's OAuth client and token from rclone.conf: on Dropbox a cursor
-for one folder and everything under it, on Drive a page token for the whole account, read for
-one folder with the IDs listed under it (drive_folders). rclone.conf is only ever read, and
+for one folder and everything under it, on Drive a page token for the whole account, read
+for the account or for one folder (drive_changes). rclone.conf is only ever read, and
 only for the client and the refresh token: the access token used is this module's own, kept
 in memory and refreshed when it expires (about hourly). No error raised here carries a token,
 a secret or anything the cloud answered, and nothing here logs.
@@ -21,7 +21,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-from . import drive_folders
+from . import drive_changes
 from .cloud_api import GET, Ask, CloudError, request
 
 # A remote with any other option (team_drive, root_folder_id, another scope, root namespace,
@@ -77,13 +77,13 @@ class Account:
             )
             cursor = ans.get("cursor")
         else:
-            cursor = drive_folders.start(ask)
+            cursor = drive_changes.start(ask)
         if not isinstance(cursor, str) or not cursor:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
 
     def probe(
-        self, cursor: str, folder: drive_folders.FolderIds | None = None
+        self, cursor: str, folder: drive_changes.FolderIds | None = None
     ) -> str | None:
         """The cursor to keep if nothing changed since cursor, None if something did: on
         Drive, given the folder's IDs as listed after cursor was taken, in that folder only.
@@ -96,19 +96,19 @@ class Account:
         if kind == "dropbox":
             new = _dropbox_since(ask, value)
         else:
-            new = drive_folders.since(ask, value, folder)
+            new = drive_changes.since(ask, value, folder)
         return None if new is None else f"{ident}:{new}"
 
     def folder_ids(
         self, path: str, give_up: Callable[[], bool]
-    ) -> drive_folders.FolderIds | None:
-        """The Drive folder at path listed, for probe: drive_folders.listed. Only ever with
+    ) -> drive_changes.FolderIds | None:
+        """The Drive folder at path listed, for probe: drive_changes.listed. Only ever with
         a Drive's token: the remote may have been made again, as another kind, since the
         daemon last looked."""
         kind, ask, _ = self._session()
         if kind != "drive":
             raise CloudError("not a Drive")
-        return drive_folders.listed(ask, path, give_up)
+        return drive_changes.listed(ask, path, give_up)
 
     def _session(self) -> tuple[str, Ask, str]:
         """The remote's type, how to ask it, and who it signs in as."""

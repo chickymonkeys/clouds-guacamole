@@ -26,14 +26,14 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
-from guac import cloud_api, cloud_changes, config, drive_folders, filters, util
+from guac import cloud_api, cloud_changes, config, drive_changes, filters, util
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
 from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
 from tests.recovery_sandbox import FakeInotify, MockedJobs
 
-IDS = drive_folders.FolderIds(
+IDS = drive_changes.FolderIds(
     frozenset({"f", "x"}),
     {"top": ("Top", frozenset({"r"}))},
     frozenset({("r", "top"), ("top", "f")}),
@@ -657,7 +657,7 @@ class DriveIds(Probing):
 
     async def test_what_the_sync_writes_here_forgets_its_listing(self) -> None:
         """An item that came after the listing, written here by the sync, and gone from
-        the folder before the next probe: only the sync's own write tells. drive_folders
+        the folder before the next probe: only the sync's own write tells. drive_changes
         relies on it."""
         self.feed.answer = "changed"
         self.f.next_due = time.time() - 1

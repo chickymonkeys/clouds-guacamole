@@ -1,7 +1,7 @@
 """One call to a cloud's own HTTPS API, and what is said when it fails.
 
-Shared by cloud_changes (the account, its tokens, Dropbox) and drive_folders (one Drive folder's
-changes). No error raised here carries a token, a secret or anything the cloud answered.
+Shared by cloud_changes (the account, its tokens, Dropbox) and drive_changes (Drive's change
+feed). No error raised here carries a token, a secret or anything the cloud answered.
 """
 
 import http.client
