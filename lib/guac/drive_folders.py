@@ -84,15 +84,17 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     if not above:
         return None  # My Drive itself: every change in it is under it
     del above[parent]  # the folder itself is inside
-    inside, todo = {parent}, [parent]
+    inside, todo, group_size = {parent}, [parent], _GROUP
     while todo:
-        group, todo = todo[:_GROUP], todo[_GROUP:]
+        group, todo = todo[:group_size], todo[group_size:]
         q = " or ".join(f"'{i}' in parents" for i in group)
         fields = "id,mimeType,resourceKey"
         items = list(_list(ask, f"({q})", fields, give_up))
         if not items and len(group) > 1:
             # Drive sometimes answers "a in parents or b in parents" with nothing (rclone
-            # #3114, #4289): only a folder asked alone is believed empty
+            # #3114, #4289): only a folder asked alone is believed empty, and once seen,
+            # as rclone does, every folder left is asked alone
+            group_size = 1
             items = [
                 i
                 for one in group

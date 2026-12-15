@@ -144,6 +144,25 @@ class Listing(unittest.TestCase):
         self.assertEqual(ask.query(53)["q"], "('s50' in parents) and trashed = false")
         self.assertEqual(len(ask.urls), 54)
 
+    def test_once_a_group_answered_nothing_every_folder_left_is_asked_alone(
+        self,
+    ) -> None:
+        subs = [item(f"s{i}", FOLDER) for i in range(50)]
+        ask = Ask(
+            {"files": [item("f", FOLDER)]},
+            {"files": [*subs, item("a", FOLDER), item("b", FOLDER)]},
+            {"files": []},  # s0..s49 together: Drive's bug, or all empty
+            *[{"files": []}] * 50,  # each alone
+            {"files": [item("a1")]},  # a, then b: alone too, not together
+            {"files": [item("b1")]},
+        )
+        ids = listed(ask, "f", never)
+        assert ids is not None
+        self.assertEqual(ask.query(53)["q"], "('a' in parents) and trashed = false")
+        self.assertEqual(ask.query(54)["q"], "('b' in parents) and trashed = false")
+        self.assertLessEqual({"a1", "b1"}, ids.inside)
+        self.assertEqual(ask.answers, [])
+
     def test_no_ids_where_they_would_not_tell_its_changes_apart(self) -> None:
         top = {"files": [item("f", FOLDER)]}
         for why, path, answers in (
