@@ -35,6 +35,11 @@ _TOKEN_URLS = {
 }
 _DRIVE = "https://www.googleapis.com/drive/v3/changes"
 _DROPBOX = "https://api.dropboxapi.com/2/files/list_folder/"
+_DROPBOX_ACCOUNT = "https://api.dropboxapi.com/2/users/get_current_account"
+_GET: Any = object()  # a call with no body
+Ask = Callable[
+    ..., dict[str, Any]
+]  # (url, body=_GET): the cloud's answer, with a token
 # Every change the account can see, wherever it is: a shortcut's target may be elsewhere
 _DRIVE_SCOPE = {
     "includeItemsFromAllDrives": "true",
@@ -72,17 +77,19 @@ class Account:
         self._conf: dict[str, Any] | None = None
         self._access = ""  # never rclone's: refreshed here, kept for this sign-in
         self._expires = 0.0
+        # Dropbox, per sign-in: whether paths name the user's own space (asked once)
+        self._home: dict[str, bool] = {}
 
     def supported(self) -> bool:
         with self._lock:
             self._reload()
-            return self._conf is not None
+            conf = self._conf
+            return conf is not None and self._home.get(conf["ident"]) is not False
 
     def take(self, path: str) -> str:
         """A cursor for the cloud as it is now: on Dropbox for path and below, on Drive for
         the whole account."""
-        kind, bearer, ident = self._session()
-        ask = partial(self._ask, bearer)
+        kind, ask, ident = self._session()
         if kind == "dropbox":
             ans = ask(
                 _DROPBOX + "get_latest_cursor",
@@ -104,18 +111,39 @@ class Account:
     def probe(self, cursor: str) -> str | None:
         """The cursor to keep if nothing changed since cursor, None if something did.
         CloudError when the cloud can't tell, for whatever reason."""
-        kind, bearer, ident = self._session()
+        kind, ask, ident = self._session()
         own, _, value = cursor.partition(":")
         if own != ident:
             # Signed in again, perhaps as someone else: this cursor says nothing about it
             raise CloudError("the account changed")
-        since = _dropbox_since if kind == "dropbox" else _drive_since
-        new = since(partial(self._ask, bearer), value)
+        new = (_dropbox_since if kind == "dropbox" else _drive_since)(ask, value)
         return None if new is None else f"{ident}:{new}"
 
-    def _ask(
-        self, bearer: str, url: str, body: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def _session(self) -> tuple[str, Ask, str]:
+        """The remote's type, how to ask it, and who it signs in as."""
+        kind, bearer, ident = self._token()
+        ask = partial(self._ask, bearer)
+        if kind == "dropbox":
+            self._check_home(ask, ident)
+        return kind, ask, ident
+
+    def _check_home(self, ask: Ask, ident: str) -> None:
+        """Paths sent here name the user's own Dropbox. In a team space rclone works from the
+        team's root instead, where the same path can be another folder: no feed then. Asked
+        once per sign-in; a failure says nothing yet, and the check runs in full."""
+        with self._lock:
+            home = self._home.get(ident)
+        if home is None:
+            root = ask(_DROPBOX_ACCOUNT, None).get("root_info")
+            if not isinstance(root, dict) or not root.get("root_namespace_id"):
+                raise CloudError("unexpected answer")
+            home = root["root_namespace_id"] == root.get("home_namespace_id")
+            with self._lock:
+                self._home[ident] = home
+        if not home:
+            raise CloudError("a Dropbox team space")
+
+    def _ask(self, bearer: str, url: str, body: Any = _GET) -> dict[str, Any]:
         """One call; an access token the cloud refuses isn't used again."""
         try:
             return _call(url, bearer, body)
@@ -124,7 +152,7 @@ class Account:
                 self._forget_access(bearer)
             raise
 
-    def _session(self) -> tuple[str, str, str]:
+    def _token(self) -> tuple[str, str, str]:
         """The remote's type, a valid access token, and who it signs in as."""
         with self._refreshing:
             with self._lock:
@@ -230,7 +258,7 @@ def _set_from_environment(remote: str, kind: str) -> bool:
     return any(name.startswith(prefixes) for name in os.environ)
 
 
-def _dropbox_since(ask: Callable[..., dict[str, Any]], cursor: str) -> str | None:
+def _dropbox_since(ask: Ask, cursor: str) -> str | None:
     ans = ask(_DROPBOX + "continue", {"cursor": cursor})
     entries, new = ans.get("entries"), ans.get("cursor")
     if not isinstance(entries, list):
@@ -242,7 +270,7 @@ def _dropbox_since(ask: Callable[..., dict[str, Any]], cursor: str) -> str | Non
     return new
 
 
-def _drive_since(ask: Callable[..., dict[str, Any]], token: str) -> str | None:
+def _drive_since(ask: Ask, token: str) -> str | None:
     query = urllib.parse.urlencode(
         {
             "pageToken": token,
@@ -262,10 +290,11 @@ def _drive_since(ask: Callable[..., dict[str, Any]], token: str) -> str | None:
     return new
 
 
-def _call(url: str, bearer: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+def _call(url: str, bearer: str, body: Any = _GET) -> dict[str, Any]:
+    """body: sent as JSON in a POST (None as null, as Dropbox wants for no arguments)."""
     headers = {"Authorization": f"Bearer {bearer}"}
     data = None
-    if body is not None:
+    if body is not _GET:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode()
     return _request(urllib.request.Request(url, data=data, headers=headers))

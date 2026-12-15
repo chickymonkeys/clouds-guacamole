@@ -35,13 +35,16 @@ OWN = "OWN-sekrit"  # the access token guacd refreshes for itself; ACCESS is rcl
 class Cloud:
     """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status or an error.
     A token refresh is answered on its own (OWN, unless refresh_answers says otherwise) and
-    kept apart, in refreshes."""
+    kept apart, in refreshes; Dropbox's account question too (one's own space, unless
+    account_answers says otherwise), in accounts."""
 
     def __init__(self, *answers: object):
         self.answers = list(answers)
         self.requests: list[urllib.request.Request] = []
         self.refreshes: list[urllib.request.Request] = []
         self.refresh_answers: list[object] = []
+        self.accounts: list[urllib.request.Request] = []
+        self.account_answers: list[object] = []
 
     def __call__(self, req: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
         if req.full_url in cloud_changes._TOKEN_URLS.values():
@@ -50,6 +53,13 @@ class Cloud:
                 self.refresh_answers.pop(0)
                 if self.refresh_answers
                 else {"access_token": OWN, "expires_in": 3600}
+            )
+        elif req.full_url == cloud_changes._DROPBOX_ACCOUNT:
+            self.accounts.append(req)
+            answer = (
+                self.account_answers.pop(0)
+                if self.account_answers
+                else {"root_info": {"root_namespace_id": "1", "home_namespace_id": "1"}}
             )
         else:
             self.requests.append(req)
@@ -248,6 +258,57 @@ class Redirects(Base):
         with self.assertRaisesRegex(CloudError, "HTTP 302"):
             cloud_changes._call(url, ACCESS)
         self.assertEqual(seen, [("/changes", f"Bearer {ACCESS}")])
+
+
+class TeamSpace(Base):
+    def test_asked_once_per_sign_in(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers({"cursor": "1"}, {"cursor": "2"})
+        acct.take("x")
+        acct.take("x")
+        self.assertEqual(len(cloud.accounts), 1)
+        req = cloud.accounts[0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.data, b"null")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
+
+    def test_a_team_space_is_not_a_remote_this_can_check(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers()
+        cloud.account_answers = [
+            {
+                "root_info": {
+                    ".tag": "team",
+                    "root_namespace_id": "7",
+                    "home_namespace_id": "8",
+                }
+            }
+        ]
+        with self.assertRaisesRegex(CloudError, "team space"):
+            acct.take("x")
+        self.assertFalse(acct.supported())
+        self.assertEqual(cloud.requests, [], "its folders weren't asked about")
+        with self.assertRaises(CloudError):
+            acct.probe("x:1")
+        self.assertEqual(len(cloud.accounts), 1)
+
+    def test_no_answer_is_no_verdict(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers({"cursor": "1"})
+        cloud.account_answers = [500, {"no": "root_info"}]
+        for _ in range(2):
+            with self.assertRaises(CloudError):
+                acct.take("x")
+            self.assertTrue(acct.supported())
+        acct.take("x")
+        self.assertEqual(len(cloud.accounts), 3)
+
+    def test_drive_is_not_asked(self) -> None:
+        acct = self.write("drive")
+        cloud = self.answers({"startPageToken": "1"})
+        acct.take("")
+        self.assertEqual(cloud.accounts, [])
 
 
 class Drive(Base):
