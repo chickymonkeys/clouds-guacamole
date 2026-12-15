@@ -30,7 +30,16 @@ sys.path.insert(0, str(REPO))
 from guac import cloud_api, cloud_changes, config, drive_changes, filters, util
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
-from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
+from guac.inotify import (
+    IN_CLOSE_WRITE,
+    IN_CREATE,
+    IN_MODIFY,
+    IN_MOVED_FROM,
+    IN_MOVED_TO,
+    WATCH_MASK,
+    Event,
+    Inotify,
+)
 
 from tests.recovery_sandbox import FakeInotify, MockedJobs
 
@@ -711,6 +720,42 @@ class DriveIds(Probing):
         self.assertLess(time.monotonic() - started, 1)
         await self.passes()
         self.assertEqual(self.feed.calls[-1], "bisync a")
+
+    async def test_a_file_the_sync_brings_under_a_temp_name_forgets_it_too(
+        self,
+    ) -> None:
+        """As rclone writes (the second review's test_pin4.py): name.XXXX.partial, then
+        renamed. An empty file is never written to: no IN_MODIFY, only the rename tells.
+        Whatever runs after, no probe is ever given the IDs listed before."""
+        for written in (False, True):
+            with self.subTest(written=written):
+                self.feed.answer = "changed"
+                self.f.next_due = time.time() - 1
+                await self.passes()
+                self.assertIs(self.f.next_cursor and self.f.next_cursor.ids, IDS)
+                part = "came.md.a1b2c3d4.partial"
+                (self.local / "came.md").write_text("x" if written else "")
+                wd = self.ino.wds[str(self.local)]
+                self.ino.events += [
+                    Event(wd, IN_CREATE, 0, part),
+                    *([Event(wd, IN_MODIFY, 0, part)] if written else []),
+                    Event(wd, IN_CLOSE_WRITE, 0, part),
+                    Event(wd, IN_MOVED_FROM, 1, part),
+                    Event(wd, IN_MOVED_TO, 1, "came.md"),
+                ]
+                self.d._on_inotify()
+                await self.d._finish_sync(self.f, {"success": True})
+                self.assertFalse(self.d._may_skip(self.f, time.time()))
+                self.feed.answer = "same"
+                probes = len(self.feed.probed_with)
+                for _ in range(3):
+                    self.f.last_event = time.time() - 60
+                    self.f.next_due = min(self.f.next_due, time.time() - 1)
+                    await self.passes()
+                    if self.f.job_id:
+                        await self.d._finish_sync(self.f, {"success": True})
+                self.assertNotIn(IDS, self.feed.probed_with[probes:])
+                await self.ready(self.f)
 
     async def test_a_write_while_it_lists_ends_it_and_its_sync_starts(self) -> None:
         """A file written and still open: no close, so not dirty, but the cursor goes."""
