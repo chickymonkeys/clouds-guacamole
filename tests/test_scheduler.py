@@ -316,6 +316,18 @@ class SyncHandling(SchedulerJobs):
         await self.d._poll_job(self.f)
         self.assertTrue(self.state()["localChanges"])
 
+    async def test_an_edit_while_the_sync_starts_is_not_lost(self) -> None:
+        async def rc(method: str, params: dict, **kw: object) -> dict:
+            if method == "sync/bisync":
+                # Saved after bisync may have listed it, before guacd heard the job started
+                self.d._mark_folder_dirty(self.f, time.time())
+            return {"jobid": 1}
+
+        self.rc_mock.side_effect = rc
+        await self.start()
+        await self.finish({"success": True})
+        self.assertTrue(self.f.dirty_since, "another sync follows")
+
     async def test_restored_local_folder_is_watched_again(self) -> None:
         watch = self.d._watch_folder = Mock()
         self.f.watching = False

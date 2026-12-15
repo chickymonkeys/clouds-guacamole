@@ -290,6 +290,7 @@ class SyncingMixin(DaemonCore):
             f.recovery_attempted = True
             self._persist_folder(f)
         worker = await self._start_worker(f)
+        seen = f.last_event
         try:
             res = await self.rc("sync/bisync", params, timeout=30, client=worker.rcc)
         except Exception:
@@ -300,7 +301,8 @@ class SyncingMixin(DaemonCore):
         f.progress = {}
         f.run_had_changes = bool(f.dirty_since and not f.followup_only)
         f.dirty_since = 0
-        f.dirty_during_run = False
+        # A change while bisync was being asked may have come after it looked
+        f.dirty_during_run = f.last_event != seen
         f.followup_only = False
         f.force_next = False
         log.info(
