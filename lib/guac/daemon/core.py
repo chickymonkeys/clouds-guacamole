@@ -39,6 +39,7 @@ class DaemonCore:
         # Change checks with the clouds (probing.py), two at a time
         self._cloud_slots = threading.BoundedSemaphore(2)
         self._cloud_accounts: dict[str, cloud_changes.Account] = {}
+        self._cloud_unreadable: set[str] = set()  # told once in the log
         self.engine: asyncio.subprocess.Process | None = None
         self.workers: dict[str, SyncWorker] = {}  # folder id -> rclone running its sync
         self.engine_state = "starting"

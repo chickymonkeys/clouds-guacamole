@@ -33,7 +33,18 @@ class ProbingMixin(DaemonCore):
         if acct is None or acct.conf_path != self.rclone_config_path:
             acct = cloud_changes.Account(self.rclone_config_path, remote)
             self._cloud_accounts[remote] = acct
-        return acct if acct.supported() else None
+        try:
+            return acct if acct.supported() else None
+        except Exception as e:  # noqa: BLE001 - whatever is in the file, the scheduler lives
+            if remote not in self._cloud_unreadable:
+                self._cloud_unreadable.add(remote)
+                log.info(
+                    "%s: rclone.conf can't be read for change checks (%s); "
+                    "its folders are checked in full",
+                    remote,
+                    type(e).__name__,
+                )
+            return None
 
     def _may_skip(self: "Daemon", f: Folder, now: float) -> bool:
         """Whether f's check is left out if the cloud reports no change since its last full
