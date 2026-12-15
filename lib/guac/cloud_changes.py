@@ -4,12 +4,13 @@ rclone offers no change feed (no rc command, no backend command), so this calls 
 own change APIs with the remote's OAuth client and token from rclone.conf: on Dropbox a cursor
 for one folder and everything under it, on Drive a page token for the whole account. rclone.conf
 is only ever read, and only for the client and the refresh token: the access token used is
-this module's own, refreshed in memory once per lifetime. No error raised here carries a token,
-a secret or anything the cloud answered, and nothing here logs.
+this module's own, kept in memory and refreshed when it expires (about hourly). No error raised
+here carries a token, a secret or anything the cloud answered, and nothing here logs.
 """
 
 import configparser
 import hashlib
+import http.client
 import json
 import os
 import threading
@@ -21,8 +22,10 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-# For each socket operation, not the whole call: a refresh and then a call can take twice that.
-# guacd's own wait (probing.CLOUD_TIMEOUT) bounds the whole; this frees the thread soon after
+# For each socket operation, not the whole call, which may also refresh the token and, on
+# Dropbox, first ask whose space it is: several times that. guacd's own wait
+# (probing.CLOUD_TIMEOUT) bounds the whole; this keeps a call given up on from holding its
+# thread for long
 HTTP_TIMEOUT = 8.0
 # A remote with any other option (team_drive, root_folder_id, another scope, root namespace,
 # ...) may see the cloud differently from the one feed asked here: it keeps its timed full
@@ -33,6 +36,7 @@ _TOKEN_URLS = {
     "drive": "https://oauth2.googleapis.com/token",
     "dropbox": "https://api.dropboxapi.com/oauth2/token",
 }
+KINDS = frozenset(_TOKEN_URLS)  # the rclone remote types asked here
 _DRIVE = "https://www.googleapis.com/drive/v3/changes"
 _DROPBOX = "https://api.dropboxapi.com/2/files/list_folder/"
 _DROPBOX_ACCOUNT = "https://api.dropboxapi.com/2/users/get_current_account"
@@ -61,6 +65,10 @@ _OPENER = urllib.request.build_opener(_NoRedirects)
 
 class CloudError(Exception):
     """The cloud couldn't say. The message is only a status or a kind of failure."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status  # the HTTP status the cloud refused with, if it did
 
 
 class Account:
@@ -143,11 +151,17 @@ class Account:
             raise CloudError("a Dropbox team space")
 
     def _ask(self, bearer: str, url: str, body: Any = _GET) -> dict[str, Any]:
-        """One call; an access token the cloud refuses isn't used again."""
+        """One call, body sent as JSON in a POST (None as null, as Dropbox wants for no
+        arguments). An access token the cloud refuses isn't used again."""
+        headers = {"Authorization": f"Bearer {bearer}"}
+        data = None
+        if body is not _GET:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
         try:
-            return _call(url, bearer, body)
+            return _request(urllib.request.Request(url, data=data, headers=headers))
         except CloudError as e:
-            if str(e) == "HTTP 401":
+            if e.status == 401:
                 self._forget_access(bearer)
             raise
 
@@ -214,14 +228,13 @@ def _read_remote(path: str, remote: str) -> dict[str, Any] | None:
     refresh = token.get("refresh_token")
     if not (client_id and secret and isinstance(refresh, str) and refresh):
         return None
+    ident = hashlib.sha256(f"{kind}\0{client_id}\0{refresh}".encode()).hexdigest()
     return {
         "type": kind,
         "client_id": client_id,
         "client_secret": secret,
         "refresh_token": refresh,
-        "ident": hashlib.sha256(f"{kind}\0{client_id}\0{refresh}".encode()).hexdigest()[
-            :16
-        ],
+        "ident": ident[:16],
     }
 
 
@@ -272,7 +285,7 @@ def _drive_since(ask: Ask, token: str) -> str | None:
         {
             "pageToken": token,
             "pageSize": "1",
-            "fields": "nextPageToken,newStartPageToken,changes(fileId)",
+            "fields": "newStartPageToken,changes(fileId)",
             **_DRIVE_SCOPE,
         }
     )
@@ -287,24 +300,15 @@ def _drive_since(ask: Ask, token: str) -> str | None:
     return new
 
 
-def _call(url: str, bearer: str, body: Any = _GET) -> dict[str, Any]:
-    """body: sent as JSON in a POST (None as null, as Dropbox wants for no arguments)."""
-    headers = {"Authorization": f"Bearer {bearer}"}
-    data = None
-    if body is not _GET:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode()
-    return _request(urllib.request.Request(url, data=data, headers=headers))
-
-
 def _request(req: urllib.request.Request) -> dict[str, Any]:
     try:
         with _OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:
             raw = resp.read(1 << 20)
     except urllib.error.HTTPError as e:
         e.close()
-        raise CloudError(f"HTTP {e.code}") from None
-    except (urllib.error.URLError, OSError) as e:
+        raise CloudError(f"HTTP {e.code}", e.code) from None
+    # A URLError is an OSError; an answer cut short, or garbled, an HTTPException
+    except (OSError, http.client.HTTPException) as e:
         reason = getattr(e, "reason", e)
         raise CloudError(f"no answer ({type(reason).__name__})") from None
     try:

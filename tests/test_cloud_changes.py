@@ -4,6 +4,7 @@
 python3 tests/test_cloud_changes.py
 """
 
+import http.client
 import http.server
 import io
 import json
@@ -33,7 +34,8 @@ OWN = "OWN-sekrit"  # the access token guacd refreshes for itself; ACCESS is rcl
 
 
 class Cloud:
-    """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status or an error.
+    """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status, an error or
+    a response of its own.
     A token refresh is answered on its own (OWN, unless refresh_answers says otherwise) and
     kept apart, in refreshes; Dropbox's account question too (one's own space, unless
     account_answers says otherwise), in accounts."""
@@ -66,6 +68,8 @@ class Cloud:
             answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
             raise answer
+        if isinstance(answer, io.IOBase):
+            return cast(io.BytesIO, answer)
         if isinstance(answer, int):
             body = io.BytesIO(f'{{"error_summary": "reset/ {ACCESS}"}}'.encode())
             raise urllib.error.HTTPError(req.full_url, answer, "no", Message(), body)
@@ -256,7 +260,7 @@ class Redirects(Base):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/changes"
         with self.assertRaisesRegex(CloudError, "HTTP 302"):
-            cloud_changes._call(url, ACCESS)
+            self.write("drive")._ask(ACCESS, url)
         self.assertEqual(seen, [("/changes", f"Bearer {ACCESS}")])
 
 
@@ -318,7 +322,7 @@ class Drive(Base):
             {"startPageToken": "100"},
             {"newStartPageToken": "101", "changes": []},
             {"newStartPageToken": "101"},
-            {"nextPageToken": "101", "changes": [{"fileId": "f"}]},
+            {"changes": [{"fileId": "f"}]},
         )
         token = acct.take("Documents/Notes")
         self.assertTrue(token.endswith(":100"))
@@ -340,7 +344,7 @@ class Drive(Base):
                 "restrictToMyDrive": "false",
                 "includeItemsFromAllDrives": "true",
                 "supportsAllDrives": "true",
-                "fields": "nextPageToken,newStartPageToken,changes(fileId)",
+                "fields": "newStartPageToken,changes(fileId)",
             },
         )
         self.assertIsNotNone(acct.probe(token), "no changes listed at all is no change")
@@ -351,7 +355,7 @@ class Drive(Base):
 
     def test_an_empty_page_with_more_to_come_cannot_tell(self) -> None:
         acct = self.write("drive")
-        self.answers({"startPageToken": "100"}, {"nextPageToken": "101", "changes": []})
+        self.answers({"startPageToken": "100"}, {"changes": []})
         token = acct.take("")
         with self.assertRaises(CloudError):
             acct.probe(token)
@@ -455,6 +459,19 @@ class Tokens(Base):
             text = "".join(traceback.format_exception(caught.exception))
             for secret in (ACCESS, REFRESH, SECRET, "error_summary"):
                 self.assertNotIn(secret, text)
+
+    def test_an_answer_cut_short_is_no_answer(self) -> None:
+        acct = self.write("drive")
+
+        class Cut(io.BytesIO):
+            def read(self, *args: Any) -> bytes:
+                raise http.client.IncompleteRead(b'{"startPageToken": "PARTIAL-sekrit')
+
+        self.answers(Cut())
+        with self.assertRaisesRegex(CloudError, "no answer") as caught:
+            acct.take("")
+        text = "".join(traceback.format_exception(caught.exception))
+        self.assertNotIn("PARTIAL-sekrit", text)
 
 
 class Supported(Base):

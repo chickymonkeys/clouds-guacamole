@@ -27,7 +27,7 @@ class ProbingMixin(DaemonCore):
     def _cloud_account(self, remote: str) -> cloud_changes.Account | None:
         """The remote's change feed, if it is a plain Drive or Dropbox remote."""
         rtype = self.remotes.get(remote, {}).get("type")
-        if rtype not in ("drive", "dropbox") or not self.rclone_config_path:
+        if rtype not in cloud_changes.KINDS or not self.rclone_config_path:
             return None
         acct = self._cloud_accounts.get(remote)
         if acct is None or acct.conf_path != self.rclone_config_path:
