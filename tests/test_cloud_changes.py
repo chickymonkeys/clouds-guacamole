@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Asking Drive and Dropbox what changed, with rclone.conf's tokens, read-only (no network).
+
+python3 tests/test_cloud_changes.py
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from email.message import Message
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from guac import cloud_changes
+from guac.cloud_changes import Account, CloudError
+
+ACCESS, REFRESH, SECRET = "ACCESS-sekrit", "REFRESH-sekrit", "CLIENT-sekrit"
+
+
+def go_time(t: float, offset_hours: int = 1) -> str:
+    """A time as rclone (Go) saves a token's expiry: nine decimals and the local offset."""
+    dt = datetime.fromtimestamp(t, timezone(timedelta(hours=offset_hours)))
+    zone = dt.strftime("%z")
+    return f"{dt:%Y-%m-%dT%H:%M:%S}.123456789{zone[:3]}:{zone[3:]}"
+
+
+class Cloud:
+    """urlopen's stand-in: answers in turn, each a JSON dict, an HTTP status or an error."""
+
+    def __init__(self, *answers: object):
+        self.answers = list(answers)
+        self.requests: list[urllib.request.Request] = []
+
+    def __call__(self, req: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
+        self.requests.append(req)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, int):
+            body = io.BytesIO(f'{{"error_summary": "reset/ {ACCESS}"}}'.encode())
+            raise urllib.error.HTTPError(req.full_url, answer, "no", Message(), body)
+        return io.BytesIO(json.dumps(answer).encode())
+
+    def json(self, i: int) -> dict:
+        return json.loads(self.body(i) or b"{}")
+
+    def body(self, i: int) -> bytes:
+        return cast(bytes, self.requests[i].data or b"")
+
+    def query(self, i: int) -> dict:
+        return dict(
+            urllib.parse.parse_qsl(
+                urllib.parse.urlsplit(self.requests[i].full_url).query
+            )
+        )
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.conf = Path(tmp.name) / "rclone.conf"
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in list(os.environ):
+            if name.startswith("RCLONE_"):
+                del os.environ[name]
+
+    def write(
+        self, kind: str, expiry: float | None = None, extra: str = "", **token: str
+    ) -> Account:
+        tok = {
+            "access_token": ACCESS,
+            "token_type": "Bearer",
+            "refresh_token": REFRESH,
+            "expiry": go_time(time.time() + 3000 if expiry is None else expiry),
+            **token,
+        }
+        self.conf.write_text(
+            "[Other]\ntype = local\n\n"
+            f"[Box]\ntype = {kind}\nclient_id = cid\nclient_secret = {SECRET}\n"
+            f"token = {json.dumps(tok)}\n{extra}"
+        )
+        return Account(str(self.conf), "Box")
+
+    def answers(self, *answers: object) -> Cloud:
+        cloud = Cloud(*answers)
+        p = patch("urllib.request.urlopen", cloud)
+        p.start()
+        self.addCleanup(p.stop)
+        return cloud
+
+
+class Dropbox(Base):
+    def test_a_cursor_covers_the_folder_and_everything_under_it(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers({"cursor": "C1"}, {"cursor": "C0"})
+        self.assertTrue(acct.take("Docs/Thesis").endswith(":C1"))
+        acct.take("")
+        req = cloud.requests[0]
+        self.assertEqual(
+            req.full_url,
+            "https://api.dropboxapi.com/2/files/list_folder/get_latest_cursor",
+        )
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {ACCESS}")
+        self.assertEqual(
+            cloud.json(0),
+            {
+                "path": "/Docs/Thesis",
+                "recursive": True,
+                "include_deleted": True,
+                "include_mounted_folders": True,
+            },
+        )
+        self.assertEqual(cloud.json(1)["path"], "", "the whole Dropbox")
+
+    def test_what_the_feed_says(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers(
+            {"cursor": "C1"},
+            {"entries": [], "cursor": "C2", "has_more": False},
+            {
+                "entries": [{".tag": "deleted", "name": "x"}],
+                "cursor": "C3",
+                "has_more": False,
+            },
+        )
+        cursor = acct.take("Docs")
+        same = acct.probe(cursor)
+        self.assertIsNotNone(same)
+        assert same is not None
+        self.assertTrue(same.endswith(":C2"), "keeps the newer cursor")
+        self.assertEqual(
+            cloud.requests[1].full_url,
+            "https://api.dropboxapi.com/2/files/list_folder/continue",
+        )
+        self.assertEqual(cloud.json(1), {"cursor": "C1"})
+        self.assertIsNone(acct.probe(same), "a deletion is a change")
+
+    def test_anything_odd_means_it_cannot_tell(self) -> None:
+        acct = self.write("dropbox")
+        odd: list[object] = [
+            409,  # reset: the cursor expired; or path: the folder itself went
+            401,
+            429,
+            500,
+            urllib.error.URLError(OSError("Temporary failure in name resolution")),
+            TimeoutError("timed out"),
+            {"entries": [], "cursor": "C2", "has_more": True},
+            {"entries": [], "has_more": False},
+            {"cursor": "C2"},
+        ]
+        cloud = self.answers({"cursor": "C1"}, *odd)
+        cursor = acct.take("Docs")
+        for answer in odd:
+            with self.subTest(answer=answer), self.assertRaises(CloudError):
+                acct.probe(cursor)
+        self.assertEqual(len(cloud.requests), 1 + len(odd))
+
+    def test_a_401_refreshes_the_access_token_next_time(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers(
+            {"cursor": "C1"},
+            401,
+            {"access_token": "NEW", "expires_in": 14400},
+            {"entries": [], "cursor": "C2", "has_more": False},
+        )
+        cursor = acct.take("")
+        with self.assertRaises(CloudError):
+            acct.probe(cursor)
+        self.assertIsNotNone(acct.probe(cursor))
+        self.assertEqual(
+            cloud.requests[2].full_url, "https://api.dropboxapi.com/oauth2/token"
+        )
+        self.assertEqual(cloud.requests[3].get_header("Authorization"), "Bearer NEW")
+
+
+class Drive(Base):
+    def test_a_page_token_for_the_whole_account(self) -> None:
+        acct = self.write("drive")
+        cloud = self.answers(
+            {"startPageToken": "100"},
+            {"newStartPageToken": "101", "changes": []},
+            {"newStartPageToken": "101"},
+            {"nextPageToken": "101", "changes": [{"fileId": "f"}]},
+        )
+        token = acct.take("Documents/Notes")
+        self.assertTrue(token.endswith(":100"))
+        self.assertTrue(
+            cloud.requests[0].full_url.startswith(
+                "https://www.googleapis.com/drive/v3/changes/startPageToken?"
+            )
+        )
+        self.assertEqual(cloud.query(0), {"supportsAllDrives": "true"})
+        same = acct.probe(token)
+        assert same is not None
+        self.assertTrue(same.endswith(":101"))
+        self.assertEqual(
+            cloud.query(1),
+            {
+                "pageToken": "100",
+                "pageSize": "1",
+                "includeRemoved": "true",
+                "restrictToMyDrive": "false",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+                "fields": "nextPageToken,newStartPageToken,changes(fileId)",
+            },
+        )
+        self.assertIsNotNone(acct.probe(token), "no changes listed at all is no change")
+        self.assertIsNone(acct.probe(token), "anything anywhere in the account")
+        for req in cloud.requests:
+            self.assertEqual(req.get_method(), "GET")
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {ACCESS}")
+
+    def test_an_empty_page_with_more_to_come_cannot_tell(self) -> None:
+        acct = self.write("drive")
+        self.answers({"startPageToken": "100"}, {"nextPageToken": "101", "changes": []})
+        token = acct.take("")
+        with self.assertRaises(CloudError):
+            acct.probe(token)
+
+
+class Tokens(Base):
+    def test_an_expired_token_is_refreshed_in_memory_only(self) -> None:
+        for kind, url in (
+            ("drive", "https://oauth2.googleapis.com/token"),
+            ("dropbox", "https://api.dropboxapi.com/oauth2/token"),
+        ):
+            with self.subTest(kind=kind):
+                acct = self.write(kind, expiry=time.time() - 10)
+                before = self.conf.read_bytes(), self.conf.stat().st_mtime_ns
+                cursor = {"startPageToken": "1"} if kind == "drive" else {"cursor": "1"}
+                cloud = self.answers(
+                    {"access_token": "FRESH", "expires_in": 3600}, cursor, cursor
+                )
+                acct.take("")
+                acct.take("")
+                self.assertEqual(cloud.requests[0].full_url, url)
+                self.assertEqual(
+                    dict(urllib.parse.parse_qsl(cloud.body(0).decode())),
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": REFRESH,
+                        "client_id": "cid",
+                        "client_secret": SECRET,
+                    },
+                )
+                self.assertEqual(len(cloud.requests), 3, "refreshed once")
+                for req in cloud.requests[1:]:
+                    self.assertEqual(req.get_header("Authorization"), "Bearer FRESH")
+                self.assertEqual(
+                    (self.conf.read_bytes(), self.conf.stat().st_mtime_ns), before
+                )
+
+    def test_a_refresh_under_way_holds_up_no_one_asking_about_the_remote(self) -> None:
+        acct = self.write("drive", expiry=time.time() - 10)
+        asked, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def slow(req: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
+            if "oauth2" in req.full_url:
+                asked.set()
+                gate.wait(10)
+                return io.BytesIO(b'{"access_token": "FRESH", "expires_in": 3600}')
+            return io.BytesIO(b'{"startPageToken": "1"}')
+
+        with patch("urllib.request.urlopen", slow):
+            worker = threading.Thread(target=acct.take, args=("",))
+            worker.start()
+            self.assertTrue(asked.wait(5))
+            started = time.monotonic()
+            self.assertTrue(acct.supported(), "guacd's event loop asks this")
+            self.assertLess(time.monotonic() - started, 1)
+            gate.set()
+            worker.join(5)
+
+    def test_go_expiry_times(self) -> None:
+        now = time.time()
+        for text, expected in (
+            (go_time(now + 600), now + 600),
+            (go_time(now + 600, -5), now + 600),
+            (
+                datetime.fromtimestamp(now + 600, timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                now + 600,
+            ),
+            ("0001-01-01T00:00:00Z", 0),
+            ("soon", 0),
+            (None, 0),
+        ):
+            with self.subTest(text=text):
+                self.assertAlmostEqual(
+                    max(cloud_changes._expiry(text), 0), expected, delta=1
+                )
+
+    def test_rclone_conf_is_read_again_when_rclone_saves_a_token(self) -> None:
+        acct = self.write("dropbox", expiry=time.time() - 10)
+        cloud = self.answers({"cursor": "1"})
+        self.assertTrue(acct.supported())
+        time.sleep(0.01)
+        self.write("dropbox", access_token="SAVED-BY-RCLONE")
+        acct.take("")
+        self.assertEqual(len(cloud.requests), 1, "no refresh of its own")
+        self.assertEqual(
+            cloud.requests[0].get_header("Authorization"), "Bearer SAVED-BY-RCLONE"
+        )
+
+    def test_a_cursor_of_another_sign_in_says_nothing(self) -> None:
+        acct = self.write("dropbox")
+        cloud = self.answers({"cursor": "C1"})
+        cursor = acct.take("")
+        time.sleep(0.01)
+        self.write("dropbox", refresh_token="someone else")
+        with self.assertRaisesRegex(CloudError, "account changed"):
+            acct.probe(cursor)
+        self.assertEqual(len(cloud.requests), 1)
+
+    def test_no_secret_in_any_error(self) -> None:
+        acct = self.write("drive", expiry=time.time() - 10)
+        failures: list[object] = [
+            401,
+            urllib.error.URLError(OSError(f"refused {ACCESS}")),
+            {"no": "token"},
+        ]
+        self.answers(*failures)
+        for _ in failures:
+            with self.assertRaises(CloudError) as caught:
+                acct.take("")
+            text = "".join(traceback.format_exception(caught.exception))
+            for secret in (ACCESS, REFRESH, SECRET, "error_summary"):
+                self.assertNotIn(secret, text)
+
+
+class Supported(Base):
+    def test_only_plain_drive_and_dropbox_remotes(self) -> None:
+        self.assertTrue(self.write("drive").supported())
+        self.assertTrue(self.write("dropbox").supported())
+        cloud = self.answers()
+        for extra in (
+            "team_drive = 0AbC\n",
+            "root_folder_id = 1xyz\n",
+            "scope = drive.file\n",
+            "shared_with_me = true\n",
+            "impersonate = someone\n",
+            "service_account_file = /k.json\n",
+            "root_namespace = 123\n",
+            "chunk_size = 64M\n",
+        ):
+            with self.subTest(extra=extra):
+                self.assertFalse(self.write("drive", extra=extra).supported())
+        for kind in ("local", "crypt", "alias", "onedrive", "s3"):
+            with self.subTest(kind=kind):
+                self.assertFalse(self.write(kind).supported())
+        for missing in ("client_id", "client_secret"):
+            with self.subTest(missing=missing):
+                self.write("drive")
+                text = self.conf.read_text().replace(missing, "x_" + missing)
+                self.conf.write_text(
+                    text.replace(f"x_{missing} = ", f"{missing} = \n#")
+                )
+                self.assertFalse(Account(str(self.conf), "Box").supported())
+        self.assertFalse(self.write("drive", refresh_token="").supported())
+        self.assertFalse(Account(str(self.conf), "Nowhere").supported())
+        self.assertFalse(
+            Account(str(self.conf.parent / "none.conf"), "Box").supported()
+        )
+        with self.subTest("options from the environment"):
+            with patch.dict(os.environ, {"RCLONE_CONFIG_BOX_TEAM_DRIVE": "0A"}):
+                self.assertFalse(self.write("drive").supported())
+            with patch.dict(os.environ, {"RCLONE_DRIVE_ROOT_FOLDER_ID": "1x"}):
+                self.assertFalse(self.write("drive").supported())
+        with self.subTest("encrypted rclone.conf"):
+            self.conf.write_text(
+                "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nabcdef==\n"
+            )
+            self.assertFalse(Account(str(self.conf), "Box").supported())
+        self.assertEqual(cloud.requests, [])
+
+    def test_an_unsupported_remote_is_never_asked(self) -> None:
+        acct = self.write("drive", extra="team_drive = 0AbC\n")
+        cloud = self.answers()
+        with self.assertRaises(CloudError):
+            acct.take("")
+        with self.assertRaises(CloudError):
+            acct.probe("x:1")
+        self.assertEqual(cloud.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
