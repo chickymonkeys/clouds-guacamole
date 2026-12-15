@@ -176,14 +176,23 @@ def _write_filters(path: Path, text: str) -> None:
     config.write_text_atomic(path, text)
 
 
-def _write_rclone_filters(path: Path, rules: str, source: Path) -> None:
-    """Write the compiled copy of a folder's rules that rclone syncs with.
+def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
+    """The filters file rclone syncs folder fid with: a compiled copy of its rules.
+
+    source is the user's file with those rules. When it can't be read, the sync doesn't start,
+    as when bisync read it itself. When its bytes aren't exactly the rules guacd read (a lone
+    CR, bytes that aren't UTF-8, an edit not read yet), rclone would read other rules from
+    them, so it gets the file itself.
 
     bisync stores the md5 of its filters file at a resync and refuses any other file until the
     next one. When the file it last accepted holds the same user rules (the first time, that is
     the source file rclone used to read itself), the compiled copy selects the same paths, so
     its md5 is stored too: no resync. Other rules keep the old md5, so bisync still refuses
     them without the resync guacd plans for them."""
+    lf = source.read_bytes().replace(b"\r\n", b"\n")
+    if b"\r" in lf or lf != rules.encode():
+        return source
+    path = paths.rclone_filters_file(fid)
     text = compiled_filters.compile_rules(rules)
     last = path if path.exists() else source
     try:
@@ -196,6 +205,7 @@ def _write_rclone_filters(path: Path, rules: str, source: Path) -> None:
     _write_filters(path, text)
     if accepted and compiled_filters.rules_digest(held) == filters.digest(rules):
         _write_filters(_md5_file(path), filters.digest(text))
+    return path
 
 
 def _md5_file(filters_file: Path) -> Path:

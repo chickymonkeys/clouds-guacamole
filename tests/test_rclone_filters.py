@@ -31,6 +31,17 @@ def as_bisync_stored(path: Path) -> None:
     md5_file(path).write_text(hashlib.md5(path.read_bytes()).hexdigest())
 
 
+def break_filters_txt(how: str) -> None:
+    p = paths.filters_file()
+    if how == "deleted":
+        p.unlink()
+    elif how == "a dangling symlink":
+        p.unlink()
+        p.symlink_to(p.parent / "nowhere.txt")
+    else:
+        p.chmod(0)
+
+
 class HandedToRclone(MockedJobs):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -118,6 +129,30 @@ class HandedToRclone(MockedJobs):
             self.md5_of_compiled(), hashlib.md5(self.compiled.read_bytes()).hexdigest()
         )
 
+    async def test_filters_txt_that_cant_be_read_stops_the_sync(self) -> None:
+        for how in ("deleted", "a dangling symlink", "unreadable"):
+            with self.subTest(how):
+                config.write_text_atomic(paths.filters_file(), config.DEFAULT_FILTERS)
+                break_filters_txt(how)
+                self.d._global_filters_changed()
+                with self.assertRaises(OSError) as e:
+                    await self.d._start_sync(self.f)
+                self.assertEqual(e.exception.filename, str(paths.filters_file()))
+                self.rc_mock.assert_not_called()
+                paths.filters_file().unlink(missing_ok=True)
+
+    async def test_bytes_rclone_reads_otherwise_go_to_rclone_as_they_are(self) -> None:
+        for name, data in (
+            ("a lone CR", b"- a.log\r- b.log\n"),
+            ("a cut multi-byte character", b"- a\xe2\x82b\n- *.tmp\n"),
+        ):
+            with self.subTest(name):
+                paths.filters_file().write_bytes(data)
+                self.d._global_filters_changed()
+                params = await self.start()
+                self.assertEqual(params["filtersFile"], str(paths.filters_file()))
+                self.assertEqual(paths.filters_file().read_bytes(), data)
+
 
 @unittest.skipUnless(shutil.which("rclone"), "real-job coverage needs rclone")
 class RealBisyncHandover(RecoverySandbox):
@@ -164,6 +199,37 @@ class RealBisyncHandover(RecoverySandbox):
         await self.sync()
         self.assertFalse(self.f.run_resync)
         self.assertEqual(self.state()["state"], "synced")
+
+    async def test_filters_txt_that_cant_be_read_stops_the_sync(self) -> None:
+        for how in ("deleted", "a dangling symlink", "unreadable"):
+            with self.subTest(how):
+                config.write_text_atomic(paths.filters_file(), config.DEFAULT_FILTERS)
+                break_filters_txt(how)
+                self.d._global_filters_changed()
+                self.f.next_due = self.f.retry_at = 0
+                self.d.engine_state = "running"
+                await self.d._start_due_folders()
+                self.assertFalse(self.f.job_id)
+                self.assertIn(f"Can't use {paths.filters_file()}", self.f.error)
+                self.assertFalse((self.local / "b.tmp").exists(), "never synced")
+                paths.filters_file().unlink(missing_ok=True)
+
+    async def test_a_lone_cr_in_filters_txt_means_what_it_meant_to_rclone(self) -> None:
+        (self.cloud / "a.log").write_text("v1\n")
+        await self.sync()
+        # rclone read `- a.log\r- b.log` as one rule, which matches neither file
+        data = paths.filters_file().read_bytes() + b"- a.log\r- b.log\n"
+        paths.filters_file().write_bytes(data)
+        as_bisync_stored(paths.filters_file())
+        self.compiled.unlink()
+        md5_file(self.compiled).unlink()
+        self.d._read_global_filters()
+        self.f.filters_md5 = self.d._global_md5
+        (self.local / "a.log").write_text("v2\n")
+        await self.sync()
+        self.assertFalse(self.f.run_resync)
+        self.assertEqual(self.state()["state"], "synced")
+        self.assertEqual((self.cloud / "a.log").read_text(), "v2\n")
 
 
 if __name__ == "__main__":

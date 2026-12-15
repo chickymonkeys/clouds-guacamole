@@ -25,7 +25,7 @@ from .common import (
     _stats_speed,
 )
 from .core import DaemonCore
-from .fsops import _ensure_link, _write_filters, _write_rclone_filters
+from .fsops import _ensure_link, _rclone_filters, _write_filters
 
 if TYPE_CHECKING:
     from . import Daemon
@@ -256,9 +256,8 @@ class SyncingMixin(DaemonCore):
             await self.fs(_write_filters, filters_path, filters_text, timeout=5)
         f.run_filters_md5 = filters.digest(filters_text)
         workdir = paths.ensure_private_dir(paths.bisync_dir(f.id))
-        rclone_filters = paths.rclone_filters_file(f.id)
-        await self.fs(
-            _write_rclone_filters, rclone_filters, filters_text, filters_path, timeout=5
+        rclone_filters = await self.fs(
+            _rclone_filters, f.id, filters_text, filters_path, timeout=5
         )
         params: dict[str, Any] = {
             "path1": providers.bisync_remote_spec(f.remote, rtype, f.path),
