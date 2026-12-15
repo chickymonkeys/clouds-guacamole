@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
-from .. import cloud_changes
+from .. import cloud_changes, drive_folders
 from .common import Cursor, Folder
 from .core import DaemonCore
 from .fsops import _watches_see_all
@@ -161,7 +161,7 @@ class ProbingMixin(DaemonCore):
 
     async def _list_ids(
         self: "Daemon", f: Folder, cursor: Cursor, acct: cloud_changes.Account
-    ) -> cloud_changes.FolderIds | None:
+    ) -> drive_folders.FolderIds | None:
         """f's Drive items, for cursor, or None: its next probe then goes by the whole Drive.
         A local edit, or cursor forgotten, ends the listing: the sync it holds up starts."""
         started = time.monotonic()

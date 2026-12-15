@@ -26,14 +26,14 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
-from guac import cloud_changes, config, filters, util
+from guac import cloud_api, cloud_changes, config, drive_folders, filters, util
 from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
 from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
 from tests.recovery_sandbox import FakeInotify, MockedJobs
 
-IDS = cloud_changes.FolderIds(frozenset({"f", "x"}), frozenset({"top"}))
+IDS = drive_folders.FolderIds(frozenset({"f", "x"}), frozenset({"top"}))
 
 
 class Feed:
@@ -720,7 +720,7 @@ class DriveIds(Probing):
 
 class CloudCalls(MockedJobs):
     def test_a_silent_socket_gives_up_before_guacd_stops_waiting(self) -> None:
-        self.assertLess(cloud_changes.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
+        self.assertLess(cloud_api.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
 
     async def test_calls_given_up_on_never_run(self) -> None:
         gate, ran = threading.Event(), []
@@ -846,7 +846,7 @@ class Secrets(Probing):
             raise urllib.error.HTTPError(req.full_url, 401, "no", Message(), body)
 
         with (
-            patch.object(cloud_changes._OPENER, "open", cloud),
+            patch.object(cloud_api._OPENER, "open", cloud),
             self.assertLogs("guac", "DEBUG") as logs,
         ):
             await self.ready(self.f)

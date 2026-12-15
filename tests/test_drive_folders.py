@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""One Drive folder's changes told from the rest of the account's (no network).
+
+python3 tests/test_drive_folders.py
+"""
+
+import sys
+import unittest
+import urllib.parse
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from guac import drive_folders
+from guac.cloud_api import GET, CloudError
+from guac.drive_folders import FolderIds, listed, since
+
+FOLDER, SHORTCUT = drive_folders._FOLDER, drive_folders._SHORTCUT
+F = FolderIds(frozenset({"f", "x", "sub"}), frozenset({"top", "mine"}))
+
+
+class Ask:
+    """The cloud's stand-in: answers in turn, each a dict or an exception to raise."""
+
+    def __init__(self, *answers: object):
+        self.answers = list(answers)
+        self.urls: list[str] = []
+
+    def __call__(self, url: str, body: Any = GET) -> dict[str, Any]:
+        assert body is GET, "Drive is only read"
+        self.urls.append(url)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        assert isinstance(answer, dict)
+        return answer
+
+    def query(self, i: int) -> dict[str, str]:
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.urls[i]).query))
+
+
+def item(fid: str, mime: str = "text/plain", **more: object) -> dict[str, object]:
+    return {"id": fid, "name": fid, "mimeType": mime, **more}
+
+
+def change(fid: str, **file: object) -> dict[str, object]:
+    return {"changeType": "file", "fileId": fid, "removed": False, "file": file}
+
+
+def never() -> bool:
+    return False
+
+
+class Listing(unittest.TestCase):
+    """The folder's IDs, as rclone sees the folder."""
+
+    def test_the_path_walked_down_then_everything_under_it(self) -> None:
+        ask = Ask(
+            {"files": [item("w", FOLDER), item("W", FOLDER)]},
+            {"files": [item("f", FOLDER, name="It's")]},
+            {"files": [item("x"), item("sub", FOLDER)], "nextPageToken": "p2"},
+            {"files": [item("y")]},
+            {"files": [item("z")]},
+        )
+        ids = listed(ask, "w/It's", never)
+        self.assertEqual(
+            ids,
+            FolderIds(frozenset({"f", "x", "sub", "y", "z"}), frozenset({"w"})),
+        )
+        q = [ask.query(i)["q"] for i in range(5)]
+        self.assertEqual(
+            q,
+            [
+                "'root' in parents and name = 'w' and trashed = false",
+                "'w' in parents and name = 'It\\'s' and trashed = false",
+                "('f' in parents) and trashed = false",
+                "('f' in parents) and trashed = false",
+                "('sub' in parents) and trashed = false",
+            ],
+        )
+        self.assertEqual(ask.query(3)["pageToken"], "p2")
+        common = {
+            "pageSize": "1000",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        self.assertEqual(
+            {k: v for k, v in ask.query(0).items() if k != "q"},
+            {
+                **common,
+                "fields": "nextPageToken,incompleteSearch,"
+                "files(id,name,mimeType,resourceKey)",
+            },
+        )
+        self.assertEqual(
+            {k: v for k, v in ask.query(2).items() if k != "q"},
+            {
+                **common,
+                "fields": "nextPageToken,incompleteSearch,files(id,mimeType,resourceKey)",
+            },
+        )
+        for url in ask.urls:
+            self.assertTrue(
+                url.startswith("https://www.googleapis.com/drive/v3/files?")
+            )
+
+    def test_folders_asked_fifty_at_a_time_and_alone_if_none_answers(self) -> None:
+        subs = [item(f"s{i}", FOLDER) for i in range(51)]
+        ask = Ask(
+            {"files": [item("f", FOLDER)]},
+            {"files": subs},
+            # Nothing in s0..s49 together: Drive's bug, or all empty. Each is asked alone
+            {"files": []},
+            *[{"files": []}] * 49,
+            {"files": [item("deep")]},
+            {"files": []},  # s50, alone in its group, is empty
+        )
+        ids = listed(ask, "f", never)
+        assert ids is not None
+        self.assertIn("deep", ids.inside)
+        self.assertEqual(len(ids.inside), 1 + 51 + 1)
+        self.assertEqual(ask.query(2)["q"].count(" in parents"), 50)
+        self.assertEqual(ask.query(3)["q"], "'s0' in parents and trashed = false")
+        self.assertEqual(ask.query(53)["q"], "('s50' in parents) and trashed = false")
+        self.assertEqual(len(ask.urls), 54)
+
+    def test_no_ids_where_they_would_not_tell_its_changes_apart(self) -> None:
+        top = {"files": [item("f", FOLDER)]}
+        for why, path, answers in (
+            ("My Drive itself", "", ()),
+            ("not there", "f", ({"files": []},)),
+            ("not unique", "F", ({"files": [item("F", FOLDER), item("F", FOLDER)]},)),
+            ("a shortcut in the path", "F", ({"files": [item("F", SHORTCUT)]},)),
+            (
+                "a file by that name too",
+                "F",
+                ({"files": [item("F", FOLDER), item("F")]},),
+            ),
+            ("a shortcut inside", "f", (top, {"files": [item("s", SHORTCUT)]})),
+            (
+                "a resource key inside",
+                "f",
+                (top, {"files": [item("x", resourceKey="k")]}),
+            ),
+        ):
+            with self.subTest(why=why):
+                ask = Ask(*answers)
+                self.assertIsNone(listed(ask, path, never))
+                self.assertEqual(ask.answers, [], "asked all it was meant to")
+
+    def test_too_many_items(self) -> None:
+        top = {"files": [item("f", FOLDER)]}
+        with patch.object(drive_folders, "MAX_IDS", 3):
+            two = Ask(top, {"files": [item("a"), item("b")]})
+            self.assertIsNotNone(listed(two, "f", never))
+            three = Ask(top, {"files": [item("a"), item("b"), item("c")]})
+            self.assertIsNone(listed(three, "f", never))
+
+    def test_anything_odd_or_given_up_means_it_cannot_tell(self) -> None:
+        top = {"files": [item("f", FOLDER)]}
+        for answer in (
+            {"files": [], "incompleteSearch": True},
+            {"files": [{"name": "no id"}]},
+            {"files": "x"},
+            {"files": [], "nextPageToken": 5},
+            CloudError("HTTP 500"),
+        ):
+            with self.subTest(answer=answer), self.assertRaises(CloudError):
+                listed(Ask(top, answer), "f", never)
+        ask = Ask(top, {"files": [item("x")], "nextPageToken": "p"})
+        asked = []
+
+        def give_up() -> bool:
+            asked.append(1)
+            return len(asked) > 2
+
+        with self.assertRaises(CloudError):
+            listed(ask, "f", give_up)
+        self.assertEqual(len(ask.urls), 2, "no page asked once given up")
+
+
+class Changes(unittest.TestCase):
+    """The feed since a token, read for one folder: only changes that may be to it count."""
+
+    def since(self, *changes: object) -> str | None:
+        return since(
+            Ask({"changes": list(changes), "newStartPageToken": "101"}), "100", F
+        )
+
+    def test_the_feed_read(self) -> None:
+        ask = Ask({"changes": [], "newStartPageToken": "101"})
+        self.assertEqual(since(ask, "100", F), "101")
+        self.assertTrue(
+            ask.urls[0].startswith("https://www.googleapis.com/drive/v3/changes?")
+        )
+        self.assertEqual(
+            ask.query(0),
+            {
+                "pageToken": "100",
+                "pageSize": "1000",
+                "fields": "nextPageToken,newStartPageToken,"
+                "changes(changeType,fileId,removed,file(parents))",
+                "includeRemoved": "true",
+                "restrictToMyDrive": "false",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+            },
+        )
+
+    def test_changes_elsewhere_are_no_change(self) -> None:
+        for why, c in (
+            ("elsewhere", change("e", parents=["elsewhere"])),
+            ("a child added beside the path", change("new", parents=["top"])),
+            (
+                "removed, and never listed",
+                {"changeType": "file", "fileId": "gone", "removed": True},
+            ),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self.since(c), "101")
+
+    def test_changes_that_may_be_to_the_folder(self) -> None:
+        top_file: dict[str, Any] = {
+            "name": "top",
+            "parents": ["mine"],
+            "trashed": False,
+        }
+        for why, c in (
+            ("moved out", change("x", parents=["elsewhere"])),
+            ("new, or moved in", change("new", parents=["sub"])),
+            ("one of its parents in it", change("new", parents=["elsewhere", "f"])),
+            ("the folder itself", change("f", parents=["top"])),
+            ("removed", {"changeType": "file", "fileId": "x", "removed": True}),
+            # A folder of its path renamed, moved, binned or gone: the path names another
+            (
+                "a folder of its path renamed",
+                change("top", **{**top_file, "name": "Top"}),
+            ),
+            ("moved", change("top", **{**top_file, "parents": ["elsewhere"]})),
+            (
+                "moved, a parent added",
+                change("top", **{**top_file, "parents": ["mine", "e"]}),
+            ),
+            ("binned", change("top", **{**top_file, "trashed": True})),
+            ("binned unsaid", change("top", name="top", parents=["mine"])),
+            ("no name said", change("top", parents=["mine"], trashed=False)),
+            ("no parents said", change("top", name="top", trashed=False)),
+            ("removed", {"changeType": "file", "fileId": "top", "removed": True}),
+            ("no file", {"changeType": "file", "fileId": "top", "removed": False}),
+            # What it can't read counts
+            ("a shared drive's change", {"changeType": "drive", "driveId": "d"}),
+            ("parents not a list", change("e", parents="sub")),
+            ("no parents", change("e")),
+            ("no parents, as []", change("e", parents=[])),
+            (
+                "no removed",
+                {"changeType": "file", "fileId": "e", "file": {"parents": ["e2"]}},
+            ),
+            ("no file", {"changeType": "file", "fileId": "e", "removed": False}),
+            (
+                "no fileId",
+                {"changeType": "file", "removed": False, "file": {"parents": ["e2"]}},
+            ),
+            (
+                "removed not a bool",
+                {"changeType": "file", "fileId": "e", "removed": None},
+            ),
+            ("not a change", "x"),
+        ):
+            with self.subTest(why=why):
+                self.assertIsNone(self.since(change("e", parents=["e2"]), c))
+
+    def test_every_page_read_up_to_a_limit(self) -> None:
+        elsewhere = change("e", parents=["e2"])
+        pages = [{"changes": [elsewhere], "nextPageToken": f"p{i}"} for i in range(9)]
+        ask = Ask(*pages, {"changes": [], "newStartPageToken": "200"})
+        self.assertEqual(since(ask, "100", F), "200")
+        self.assertEqual(ask.query(9)["pageToken"], "p8")
+        ask = Ask(*pages, {"changes": [], "nextPageToken": "p9"})
+        self.assertIsNone(
+            since(ask, "100", F), "more than ten pages: as good as a change"
+        )
+        self.assertEqual(len(ask.urls), 10)
+        for answer in ({"changes": []}, {"changes": [], "nextPageToken": 3}, {"x": 1}):
+            with self.subTest(answer=answer), self.assertRaises(CloudError):
+                since(Ask(answer), "100", F)
+
+
+if __name__ == "__main__":
+    unittest.main()

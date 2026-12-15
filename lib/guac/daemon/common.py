@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import util
-from ..cloud_changes import FolderIds
+from ..drive_folders import FolderIds
 from ..rc import RcClient, RcError
 
 log = logging.getLogger("guac")

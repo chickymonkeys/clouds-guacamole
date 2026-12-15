@@ -1,0 +1,177 @@
+"""One Drive folder's changes, told apart from the rest of the account's.
+
+Drive's change feed is for the whole account: a change anywhere in it (a note in one kept
+folder, an app rewriting a file elsewhere every few minutes) would wake every Drive folder.
+So a folder is listed as rclone sees it, right after its page token is taken and before the
+sync lists it, and the feed read since that token counts only changes that may be to it:
+
+- an item listed (fileId in it), whatever happened to it: edited, moved out, binned, gone;
+- an item now in a folder listed: anything new under the folder is that, through its topmost
+  new folder;
+- a folder of its path renamed, moved or binned: the path now names another folder.
+
+Anything that left the folder between the token and the listing, the sync after listed gone.
+"""
+
+import urllib.parse
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from .cloud_api import Ask, CloudError
+
+CHANGES = "https://www.googleapis.com/drive/v3/changes"
+_FILES = "https://www.googleapis.com/drive/v3/files"
+# Every change the account can see, wherever it is: a shortcut's target may be elsewhere
+FEED_SCOPE = {
+    "includeItemsFromAllDrives": "true",
+    "supportsAllDrives": "true",
+    "restrictToMyDrive": "false",
+    "includeRemoved": "true",
+}
+_FOLDER = "application/vnd.google-apps.folder"
+_SHORTCUT = "application/vnd.google-apps.shortcut"
+MAX_IDS = 200_000  # a folder with more items keeps the account-wide rule
+_GROUP = 50  # folders listed in one question, as rclone's --fast-list asks
+_CHANGE_PAGES = (
+    10  # of 1000 changes: more since a cursor count as a change to the folder
+)
+
+
+@dataclass(frozen=True)
+class FolderIds:
+    """A Drive folder as listed, to tell its changes from the rest of the account's."""
+
+    inside: frozenset[str]  # the folder itself and every item under it
+    above: frozenset[str]  # the folders its path goes through, but My Drive itself
+
+
+def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None:
+    """The folder at path as rclone sees it: its path walked down from My Drive, then
+    everything under it, a level at a time, as rclone lists with --fast-list. None where its
+    IDs would not tell its changes apart: My Drive itself, a path rclone may resolve otherwise
+    (a name not unique, a shortcut), a shortcut inside (rclone follows it, and its target's
+    changes carry the target's ID), an item listed only with its resource key, as rclone
+    lists those, or too many items. give_up() is asked before each page: True ends it with
+    CloudError."""
+    path_ids: list[str] = []  # each folder of the path, from the top
+    parent = "root"
+    for name in path.split("/") if path else []:
+        found = [
+            item
+            for item in _list(
+                ask,
+                f"'{parent}' in parents and name = '{_quoted(name)}'",
+                "id,name,mimeType,resourceKey",
+                give_up,
+            )
+            if item.get("name") == name
+        ]
+        if len(found) != 1 or found[0].get("mimeType") != _FOLDER:
+            return None
+        parent = found[0]["id"]
+        path_ids.append(parent)
+    if not path_ids:
+        return None  # My Drive itself: every change in it is under it
+    inside, todo = {parent}, [parent]
+    while todo:
+        group, todo = todo[:_GROUP], todo[_GROUP:]
+        q = " or ".join(f"'{i}' in parents" for i in group)
+        fields = "id,mimeType,resourceKey"
+        items = list(_list(ask, f"({q})", fields, give_up))
+        if not items and len(group) > 1:
+            # Drive sometimes answers "a in parents or b in parents" with nothing (rclone
+            # #3114, #4289): only a folder asked alone is believed empty
+            items = [
+                i
+                for one in group
+                for i in _list(ask, f"'{one}' in parents", fields, give_up)
+            ]
+        for item in items:
+            if not _plain(item):
+                return None
+            inside.add(item["id"])
+            if item.get("mimeType") == _FOLDER:
+                todo.append(item["id"])
+        if len(inside) > MAX_IDS:
+            return None
+    return FolderIds(frozenset(inside), frozenset(path_ids[:-1]))
+
+
+def since(ask: Ask, token: str, folder: FolderIds) -> str | None:
+    """The token to keep if no change since token may be to folder, None if one may."""
+    query = {
+        "pageToken": token,
+        "pageSize": "1000",
+        "fields": "nextPageToken,newStartPageToken,"
+        "changes(changeType,fileId,removed,file(parents))",
+        **FEED_SCOPE,
+    }
+    for _ in range(_CHANGE_PAGES):
+        ans = ask(f"{CHANGES}?{urllib.parse.urlencode(query)}")
+        changes = ans.get("changes")
+        if not isinstance(changes, list):
+            raise CloudError("unexpected answer")
+        if any(_touches(c, folder) for c in changes):
+            return None
+        new, more = ans.get("newStartPageToken"), ans.get("nextPageToken")
+        if isinstance(new, str) and new:
+            return new
+        if not isinstance(more, str) or not more:
+            raise CloudError("unexpected answer")
+        query["pageToken"] = more
+    return None  # too many to read: as good as one in the folder
+
+
+def _touches(change: Any, folder: FolderIds) -> bool:
+    """Whether a change may be to folder. One it can't read counts."""
+    if not isinstance(change, dict) or change.get("changeType") != "file":
+        return True
+    fid, removed, file = change.get("fileId"), change.get("removed"), change.get("file")
+    if not isinstance(fid, str) or fid in folder.inside or fid in folder.above:
+        return True
+    if removed is True:
+        return False  # gone, or no longer shared: what it was, only its ID says
+    parents = file.get("parents") if isinstance(file, dict) else None
+    if removed is not False or not isinstance(parents, list) or not parents:
+        return True
+    return not folder.inside.isdisjoint(parents)
+
+
+def _plain(item: dict[str, Any]) -> bool:
+    """Not a shortcut, nor listed only with its resource key (an old link-shared item)."""
+    return item.get("mimeType") != _SHORTCUT and not item.get("resourceKey")
+
+
+def _list(
+    ask: Ask, q: str, fields: str, give_up: Callable[[], bool]
+) -> Iterator[dict[str, Any]]:
+    """Every item files.list finds for q, as rclone lists: none in the bin."""
+    query = {
+        "q": f"{q} and trashed = false",
+        "pageSize": "1000",
+        "fields": f"nextPageToken,incompleteSearch,files({fields})",
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+    }
+    while True:
+        if give_up():
+            raise CloudError("given up")
+        ans = ask(f"{_FILES}?{urllib.parse.urlencode(query)}")
+        files, more = ans.get("files"), ans.get("nextPageToken")
+        if not isinstance(files, list) or ans.get("incompleteSearch"):
+            raise CloudError("unexpected answer")
+        for item in files:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str)):
+                raise CloudError("unexpected answer")
+            yield item
+        if not more:
+            return
+        if not isinstance(more, str):
+            raise CloudError("unexpected answer")
+        query["pageToken"] = more
+
+
+def _quoted(name: str) -> str:
+    """name inside '' in a Drive query."""
+    return name.replace("\\", "\\\\").replace("'", "\\'")
