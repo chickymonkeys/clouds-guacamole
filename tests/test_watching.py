@@ -31,37 +31,11 @@ from guac.inotify import (
     IN_MOVE_SELF,
     IN_Q_OVERFLOW,
     IN_UNMOUNT,
-    WATCH_MASK,
     Event,
     Inotify,
 )
 
-from tests.recovery_sandbox import MockedJobs
-
-
-class FakeInotify:
-    def __init__(self) -> None:
-        self.refuse: dict[str, int] = {}  # path: errno
-        self.wds: dict[str, int] = {}
-        self.events: list[Event] = []
-        # path: directories made in it after it was listed, before its watch came
-        self.made_meanwhile: dict[str, list[Path]] = {}
-        self.masks: dict[str, int] = {}
-
-    def add_watch(self, path: str, mask: int = WATCH_MASK) -> int:
-        self.masks[path] = mask
-        if path in self.refuse:
-            raise OSError(self.refuse[path], os.strerror(self.refuse[path]))
-        for d in self.made_meanwhile.pop(path, []):
-            d.mkdir(parents=True)
-        return self.wds.setdefault(path, len(self.wds) + 1)
-
-    def rm_watch(self, wd: int) -> None:
-        pass
-
-    def read(self) -> list[Event]:
-        events, self.events = self.events, []
-        return events
+from tests.recovery_sandbox import FakeInotify, MockedJobs
 
 
 class FullyWatched(MockedJobs):

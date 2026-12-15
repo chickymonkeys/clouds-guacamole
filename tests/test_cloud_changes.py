@@ -94,6 +94,7 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.conf = Path(tmp.name) / "rclone.conf"
+        self.saves = 0
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -115,6 +116,10 @@ class Base(unittest.TestCase):
             f"[Box]\ntype = {kind}\nclient_id = cid\nclient_secret = {SECRET}\n"
             f"token = {json.dumps(tok)}\n{extra}"
         )
+        # Each save a second after the last, whatever the filesystem's clock: Account
+        # reads the file again only when its mtime or size changed
+        self.saves += 1
+        os.utime(self.conf, ns=(0, self.saves * 1_000_000_000))
         return Account(str(self.conf), "Box")
 
     def answers(self, *answers: object) -> Cloud:
@@ -424,11 +429,9 @@ class Tokens(Base):
         acct = self.write("dropbox")
         cloud = self.answers({"cursor": "1"}, {"cursor": "2"}, {"cursor": "3"})
         acct.take("")
-        time.sleep(0.01)
         self.write("dropbox", access_token="SAVED-BY-RCLONE")
         acct.take("")
         self.assertEqual(len(cloud.refreshes), 1)
-        time.sleep(0.01)
         self.write("dropbox", refresh_token="signed in again")
         acct.take("")
         self.assertEqual(len(cloud.refreshes), 2)
@@ -439,7 +442,6 @@ class Tokens(Base):
         acct = self.write("dropbox")
         cloud = self.answers({"cursor": "C1"})
         cursor = acct.take("")
-        time.sleep(0.01)
         self.write("dropbox", refresh_token="someone else")
         with self.assertRaisesRegex(CloudError, "account changed"):
             acct.probe(cursor)

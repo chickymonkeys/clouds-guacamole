@@ -19,6 +19,7 @@ from guac import config, filters, paths, providers
 from guac.daemon import (
     Daemon,
 )
+from guac.inotify import WATCH_MASK, Event
 
 REPO = Path(__file__).resolve().parents[1]
 OMARCHY_SHELL = Path("/usr/share/omarchy/shell")
@@ -130,6 +131,33 @@ def _write_in_place(path: Path, data: bytes) -> None:
     """Save over a file's own bytes, as programs that don't write a new file and rename do."""
     with open(path, "r+b") as fh:
         fh.write(data)
+
+
+class FakeInotify:
+    """inotify's stand-in: watches that see nothing but the events a test adds."""
+
+    def __init__(self) -> None:
+        self.refuse: dict[str, int] = {}  # path: errno
+        self.wds: dict[str, int] = {}
+        self.events: list[Event] = []
+        # path: directories made in it after it was listed, before its watch came
+        self.made_meanwhile: dict[str, list[Path]] = {}
+        self.masks: dict[str, int] = {}
+
+    def add_watch(self, path: str, mask: int = WATCH_MASK) -> int:
+        self.masks[path] = mask
+        if path in self.refuse:
+            raise OSError(self.refuse[path], os.strerror(self.refuse[path]))
+        for d in self.made_meanwhile.pop(path, []):
+            d.mkdir(parents=True)
+        return self.wds.setdefault(path, len(self.wds) + 1)
+
+    def rm_watch(self, wd: int) -> None:
+        pass
+
+    def read(self) -> list[Event]:
+        events, self.events = self.events, []
+        return events
 
 
 class MockedJobs(RecoverySandbox):

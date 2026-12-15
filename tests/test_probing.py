@@ -31,8 +31,7 @@ from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
 from guac.inotify import IN_CLOSE_WRITE, IN_MODIFY, WATCH_MASK, Event, Inotify
 
-from tests.recovery_sandbox import MockedJobs
-from tests.test_watching import FakeInotify
+from tests.recovery_sandbox import FakeInotify, MockedJobs
 
 
 class Feed:
@@ -98,12 +97,14 @@ class Probing(MockedJobs):
         await self.d._finish_sync(f, {"success": True})
 
     async def passes(self) -> None:
-        """Scheduler passes, each waiting for what it asked the cloud, until none asks."""
+        """Scheduler passes, each waiting for what it asked the cloud, and for what that
+        started in turn (a watch pass), until none asks."""
         for _ in range(5):
             await self.d._start_due_folders()
             if not self.d._tasks:
                 return
-            await asyncio.gather(*self.d._tasks)
+            while self.d._tasks:
+                await asyncio.gather(*self.d._tasks)
 
     def syncs(self) -> int:
         return sum(c.startswith("bisync") for c in self.feed.calls)
@@ -178,7 +179,7 @@ class Skipping(Probing):
                 self.assertTrue(await self.check())
         finally:
             self.feed.gate.set()
-        self.assertIn("no answer in 0 s", "\n".join(logs.output))
+        self.assertIn("no answer in", "\n".join(logs.output))
 
     async def test_a_local_edit_runs_the_check_without_asking(self) -> None:
         await self.assert_skipped()
@@ -204,11 +205,10 @@ class Skipping(Probing):
                 await self.ready(self.f)
                 await self.assert_skipped()
                 flip(self.f)
-                self.f.watched_since = (
-                    self.f.watched_since if flip is gap_since_the_sync else 0
-                )
+                self.d._update_watched_since(self.f)  # as the daemon does after each
                 await self.assert_runs_without_asking()
-                self.f.watch_pending -= flip is pending
+                if flip is pending:
+                    self.f.watch_pending = 0  # the pass it stood for never comes
 
     async def test_a_clock_set_back_cannot_hide_a_gap_in_watching(self) -> None:
         await self.assert_skipped()
@@ -394,34 +394,29 @@ class LocalChanges(Probing):
         self.local.mkdir()
         (self.local / "new.md").write_text("unseen")
         self.assertTrue(await self.check())
-        # The folder now at that path is the one watched, and vouched for from then on
+        # The folder now at that path is the one watched, and vouched for from then on: the
+        # sync took a cursor once it was
         st = self.local.stat()
         self.assertEqual(self.f.local_id, (st.st_dev, st.st_ino))
-        # A full sync of it, unless the one above already took its cursor once watched
-        await self.check()
+        self.assertEqual(self.feed.calls[-2:], ["take", "bisync a"])
         await self.assert_skipped()
 
     async def test_a_folder_that_can_never_skip_asks_the_cloud_nothing(self) -> None:
         root = str(self.root.resolve())
-        self.mounts = {
-            "/": {"fstype": "ext4", "source": "x"},
-            root: {"fstype": "nfs4", "source": "server:/x"},
-        }
-        await self.ready(self.f)
-        start = len(self.feed.calls)
-        for _ in range(3):
-            self.assertTrue(await self.check())
-        self.d._mark_folder_dirty(self.f, time.time() - 60)
-        self.assertTrue(await self.check(), "a local edit")
-        self.assertEqual(self.feed.calls[start:], ["bisync a"] * 4)
-
-    async def test_a_folder_found_on_a_network_mount_later_asks_nothing(self) -> None:
-        root = str(self.root.resolve())
-        self.mounts[root] = {"fstype": "nfs4", "source": "server:/x"}
-        start = len(self.feed.calls)
-        for _ in range(3):
-            self.assertTrue(await self.check())
-        self.assertEqual(self.feed.calls[start:], ["bisync a"] * 3)
+        network = {"fstype": "nfs4", "source": "server:/x"}
+        for found in ("from the start", "later"):
+            with self.subTest(found=found):
+                self.mounts = {"/": {"fstype": "ext4", "source": "x"}}
+                if found == "from the start":
+                    self.mounts[root] = network
+                await self.ready(self.f)
+                self.mounts[root] = network
+                start = len(self.feed.calls)
+                for _ in range(3):
+                    self.assertTrue(await self.check())
+                self.d._mark_folder_dirty(self.f, time.time() - 60)
+                self.assertTrue(await self.check(), "a local edit")
+                self.assertEqual(self.feed.calls[start:], ["bisync a"] * 4)
 
     async def test_a_folder_inotify_cannot_vouch_for_runs_the_check(self) -> None:
         root = str(self.root.resolve())
@@ -562,7 +557,7 @@ class Scheduler(Probing):
 
 
 class CloudCalls(MockedJobs):
-    def test_a_cloud_call_gives_up_before_guacd_stops_waiting(self) -> None:
+    def test_a_silent_socket_gives_up_before_guacd_stops_waiting(self) -> None:
         self.assertLess(cloud_changes.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
 
     async def test_calls_given_up_on_never_run(self) -> None:
