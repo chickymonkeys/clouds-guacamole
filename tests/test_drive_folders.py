@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from guac import drive_folders
 from guac.cloud_api import GET, CloudError
-from guac.drive_folders import FolderIds, listed, since
+from guac.drive_folders import FolderIds, listed, since, start
 
 FOLDER, SHORTCUT = drive_folders._FOLDER, drive_folders._SHORTCUT
 # The folders of the path, as listed: f is in Mine/top, My Drive's ID being "root-id"
@@ -353,6 +353,30 @@ class Changes(unittest.TestCase):
         ):
             with self.subTest(why=why):
                 self.assertEqual(self.since(c), "101")
+
+    def test_the_next_page_before_a_new_token(self) -> None:
+        # Drive never sends both, it says; if it did, the new token would skip a page
+        first = {
+            "changes": [change("e", parents=["e2"])],
+            "nextPageToken": "p1",
+            "newStartPageToken": "skips",
+        }
+        ask = Ask(
+            first, {"changes": [change("x", parents=["sub"])], "newStartPageToken": "t"}
+        )
+        self.assertIsNone(since(ask, "100", F))
+        ask = Ask({**first, "changes": []}, {"changes": [{"fileId": "f"}]})
+        self.assertIsNone(since(ask, "100"), "the account, read on as well")
+
+    def test_where_the_feed_stands(self) -> None:
+        ask = Ask({"startPageToken": "100"})
+        self.assertEqual(start(ask), "100")
+        self.assertEqual(
+            ask.urls,
+            [
+                "https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true"
+            ],
+        )
 
     def test_every_page_read_up_to_a_limit(self) -> None:
         elsewhere = change("e", parents=["e2"])

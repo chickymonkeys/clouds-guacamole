@@ -1,6 +1,6 @@
-"""One Drive folder's changes, told apart from the rest of the account's.
+"""Drive's change feed: where it stands, and what changed since, in the account or in one folder.
 
-Drive's change feed is for the whole account: a change anywhere in it (a note in one kept
+The feed is for the whole account: a change anywhere in it (a note in one kept
 folder, an app rewriting a file elsewhere every few minutes) would wake every Drive folder.
 So a folder is listed as rclone sees it, right after its page token is taken and before the
 sync lists it, and the feed read since that token counts only changes that may be to it:
@@ -25,10 +25,10 @@ from typing import Any
 
 from .cloud_api import Ask, CloudError
 
-CHANGES = "https://www.googleapis.com/drive/v3/changes"
+_CHANGES = "https://www.googleapis.com/drive/v3/changes"
 _FILES = "https://www.googleapis.com/drive/v3/files"
 # Every change the account can see, wherever it is: a shortcut's target may be elsewhere
-FEED_SCOPE = {
+_FEED_SCOPE = {
     "includeItemsFromAllDrives": "true",
     "supportsAllDrives": "true",
     "restrictToMyDrive": "false",
@@ -114,24 +114,38 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     return FolderIds(frozenset(inside), above, frozenset(names))
 
 
-def since(ask: Ask, token: str, folder: FolderIds) -> str | None:
-    """The token to keep if no change since token may be to folder, None if one may."""
+def start(ask: Ask) -> Any:
+    """A page token for the feed as it is now, as Drive answers it."""
+    return ask(f"{_CHANGES}/startPageToken?supportsAllDrives=true").get(
+        "startPageToken"
+    )
+
+
+def since(ask: Ask, token: str, folder: FolderIds | None = None) -> str | None:
+    """The token to keep if no change since token may be to folder (or is in the account,
+    without one), None if one may."""
     query = {
         "pageToken": token,
-        "pageSize": "1000",
-        "fields": "nextPageToken,newStartPageToken,"
-        "changes(changeType,fileId,removed,file(name,parents,trashed))",
-        **FEED_SCOPE,
+        # Any change answers for the account: one is enough
+        "pageSize": "1000" if folder else "1",
+        "fields": "nextPageToken,newStartPageToken,changes("
+        + (
+            "changeType,fileId,removed,file(name,parents,trashed))"
+            if folder
+            else "fileId)"
+        ),
+        **_FEED_SCOPE,
     }
     for _ in range(_CHANGE_PAGES):
-        ans = ask(f"{CHANGES}?{urllib.parse.urlencode(query)}")
-        changes = ans.get("changes")
+        ans = ask(f"{_CHANGES}?{urllib.parse.urlencode(query)}")
+        changes = ans.get("changes", [])
         if not isinstance(changes, list):
             raise CloudError("unexpected answer")
-        if any(_touches(c, folder) for c in changes):
+        if changes and (not folder or any(_touches(c, folder) for c in changes)):
             return None
-        new, more = ans.get("newStartPageToken"), ans.get("nextPageToken")
-        if isinstance(new, str) and new:
+        # Pages to come first: a new token with some unread would skip them
+        more, new = ans.get("nextPageToken"), ans.get("newStartPageToken")
+        if more is None and isinstance(new, str) and new:
             return new
         if not isinstance(more, str) or not more:
             raise CloudError("unexpected answer")

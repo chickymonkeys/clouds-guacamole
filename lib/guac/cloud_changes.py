@@ -77,10 +77,7 @@ class Account:
             )
             cursor = ans.get("cursor")
         else:
-            query = urllib.parse.urlencode({"supportsAllDrives": "true"})
-            cursor = ask(f"{drive_folders.CHANGES}/startPageToken?{query}").get(
-                "startPageToken"
-            )
+            cursor = drive_folders.start(ask)
         if not isinstance(cursor, str) or not cursor:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
@@ -98,8 +95,6 @@ class Account:
             raise CloudError("the account changed")
         if kind == "dropbox":
             new = _dropbox_since(ask, value)
-        elif folder is None:
-            new = _drive_since(ask, value)
         else:
             new = drive_folders.since(ask, value, folder)
         return None if new is None else f"{ident}:{new}"
@@ -264,24 +259,4 @@ def _dropbox_since(ask: Ask, cursor: str) -> str | None:
         return None
     if ans.get("has_more") is not False or not isinstance(new, str) or not new:
         raise CloudError("unexpected answer")
-    return new
-
-
-def _drive_since(ask: Ask, token: str) -> str | None:
-    query = urllib.parse.urlencode(
-        {
-            "pageToken": token,
-            "pageSize": "1",
-            "fields": "newStartPageToken,changes(fileId)",
-            **drive_folders.FEED_SCOPE,
-        }
-    )
-    ans = ask(f"{drive_folders.CHANGES}?{query}")
-    changes, new = ans.get("changes", []), ans.get("newStartPageToken")
-    if not isinstance(changes, list):
-        raise CloudError("unexpected answer")
-    if changes:
-        return None
-    if not isinstance(new, str) or not new:
-        raise CloudError("unexpected answer")  # an empty page with more to come
     return new

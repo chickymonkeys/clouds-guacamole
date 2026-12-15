@@ -349,7 +349,7 @@ class Drive(Base):
                 "restrictToMyDrive": "false",
                 "includeItemsFromAllDrives": "true",
                 "supportsAllDrives": "true",
-                "fields": "newStartPageToken,changes(fileId)",
+                "fields": "nextPageToken,newStartPageToken,changes(fileId)",
             },
         )
         self.assertIsNotNone(acct.probe(token), "no changes listed at all is no change")
@@ -358,12 +358,24 @@ class Drive(Base):
             self.assertEqual(req.get_method(), "GET")
             self.assertEqual(req.get_header("Authorization"), f"Bearer {OWN}")
 
-    def test_an_empty_page_with_more_to_come_cannot_tell(self) -> None:
+    def test_an_empty_page_with_more_to_come_is_read_on(self) -> None:
         acct = self.write("drive")
-        self.answers({"startPageToken": "100"}, {"changes": []})
+        empty = {"changes": [], "nextPageToken": "p"}
+        cloud = self.answers(
+            {"startPageToken": "100"},
+            empty,
+            {"changes": [{"fileId": "f"}]},
+            empty,
+            {"changes": [], "newStartPageToken": "102"},
+            {"changes": []},
+        )
         token = acct.take("")
+        self.assertIsNone(acct.probe(token), "a change on the next page")
+        self.assertEqual(cloud.query(2)["pageToken"], "p")
+        same = acct.probe(token)
+        self.assertEqual(same and same.partition(":")[2], "102")
         with self.assertRaises(CloudError):
-            acct.probe(token)
+            acct.probe(token)  # no page to come, no token: can't tell
 
 
 class DriveFolder(Base):
