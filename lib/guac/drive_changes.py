@@ -19,8 +19,9 @@ that write forgets the cursor (probing, watching): bisync's own writes must stay
 """
 
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from .cloud_api import Ask, CloudError
@@ -39,6 +40,9 @@ _SHORTCUT = "application/vnd.google-apps.shortcut"
 _GROUP = 50  # folders listed in one question, as rclone's --fast-list asks
 # Pages of 1000 changes: more since a cursor count as a change to the folder
 _CHANGE_PAGES = 10
+# What a change says: all that tells whether it is to a folder, or only that it is one
+_FOLDER_FIELDS = "changes(changeType,fileId,removed,file(name,parents,trashed))"
+_ANY_FIELDS = "changes(fileId)"
 
 
 @dataclass(frozen=True)
@@ -47,7 +51,7 @@ class FolderIds:
 
     inside: frozenset[str]  # the folder itself and every item under it
     # The folders its path goes through, but My Drive itself: ID -> name and parents
-    above: dict[str, tuple[str, frozenset[str]]]
+    above: Mapping[str, tuple[str, frozenset[str]]]
     # Where each folder of the path is, and by what name, the folder itself and its place in
     # My Drive included: (parent ID, name casefolded, as Drive's name = ignores case)
     names: frozenset[tuple[str, str]]
@@ -61,8 +65,9 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     changes carry the target's ID), an item listed only with its resource key, as rclone
     lists those. give_up() is asked before each page: True ends it with CloudError, and so
     bounds the listing's size: no count does."""
-    above: dict[str, tuple[str, frozenset[str]]] = {}
-    names: set[tuple[str, str]] = set()
+    levels: list[
+        tuple[str, str, frozenset[str]]
+    ] = []  # ID, name, parents; the folder last
     parent = "root"
     for name in path.split("/") if path else []:
         found = [
@@ -80,11 +85,9 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
         if not (parents and _plain(found[0], _FOLDER)):
             return None
         parent = found[0]["id"]
-        above[parent] = (name, frozenset(parents))
-        names.update((p, name.casefold()) for p in parents)
-    if not above:
+        levels.append((parent, name, frozenset(parents)))
+    if not levels:
         return None  # My Drive itself: every change in it is under it
-    del above[parent]  # the folder itself is inside
     inside, todo, group_size = {parent}, [parent], _GROUP
     while todo:
         group, todo = todo[:group_size], todo[group_size:]
@@ -109,14 +112,21 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             inside.add(item["id"])
             if item.get("mimeType") == _FOLDER:
                 todo.append(item["id"])
-    return FolderIds(frozenset(inside), above, frozenset(names))
+    return FolderIds(
+        frozenset(inside),
+        MappingProxyType({i: (n, ps) for i, n, ps in levels[:-1]}),
+        frozenset((p, n.casefold()) for _, n, ps in levels for p in ps),
+    )
 
 
-def start(ask: Ask) -> Any:
-    """A page token for the feed as it is now, as Drive answers it."""
-    return ask(f"{_CHANGES}/startPageToken?supportsAllDrives=true").get(
+def start(ask: Ask) -> str:
+    """A page token for the feed as it is now."""
+    token = ask(f"{_CHANGES}/startPageToken?supportsAllDrives=true").get(
         "startPageToken"
     )
+    if not isinstance(token, str) or not token:
+        raise CloudError("no cursor in the answer")
+    return token
 
 
 def since(ask: Ask, token: str, folder: FolderIds | None = None) -> str | None:
@@ -124,14 +134,9 @@ def since(ask: Ask, token: str, folder: FolderIds | None = None) -> str | None:
     without one), None if one may."""
     query = {
         "pageToken": token,
-        # Any change answers for the account: one is enough
-        "pageSize": "1000" if folder else "1",
-        "fields": "nextPageToken,newStartPageToken,changes("
-        + (
-            "changeType,fileId,removed,file(name,parents,trashed))"
-            if folder
-            else "fileId)"
-        ),
+        "pageSize": "1000" if folder else "1",  # any change answers for the account
+        "fields": "nextPageToken,newStartPageToken,"
+        + (_FOLDER_FIELDS if folder else _ANY_FIELDS),
         **_FEED_SCOPE,
     }
     for _ in range(_CHANGE_PAGES):

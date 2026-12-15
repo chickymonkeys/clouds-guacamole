@@ -65,19 +65,18 @@ class Account:
         """A cursor for the cloud as it is now: on Dropbox for path and below, on Drive for
         the whole account."""
         kind, ask, ident = self._session()
-        if kind == "dropbox":
-            ans = ask(
-                _DROPBOX + "get_latest_cursor",
-                {
-                    "path": f"/{path}" if path else "",
-                    "recursive": True,
-                    "include_deleted": True,
-                    "include_mounted_folders": True,
-                },
-            )
-            cursor = ans.get("cursor")
-        else:
-            cursor = drive_changes.start(ask)
+        if kind == "drive":
+            return f"{ident}:{drive_changes.start(ask)}"
+        ans = ask(
+            _DROPBOX + "get_latest_cursor",
+            {
+                "path": f"/{path}" if path else "",
+                "recursive": True,
+                "include_deleted": True,
+                "include_mounted_folders": True,
+            },
+        )
+        cursor = ans.get("cursor")
         if not isinstance(cursor, str) or not cursor:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
