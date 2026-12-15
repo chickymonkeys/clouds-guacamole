@@ -70,6 +70,37 @@ class HandedToRclone(MockedJobs):
             "the user's file is left as it was",
         )
 
+    async def test_a_link_in_its_place_is_replaced_not_followed(self) -> None:
+        """guacd's own files in its state directory: a symlink planted there is not a way
+        to write elsewhere, nor to chmod the directory it points into."""
+        self.compiled.parent.mkdir(parents=True, exist_ok=True)
+        outside = self.compiled.parent.parent / "outside"
+        outside.mkdir(mode=0o755)
+        victim = outside / "victim.txt"
+        victim.write_text("mine\n")
+        for path in (self.compiled, md5_file(self.compiled)):
+            path.unlink(missing_ok=True)
+            path.symlink_to(victim)
+        as_bisync_stored(paths.filters_file())
+        await self.start()
+        self.assertEqual(victim.read_text(), "mine\n")
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(self.compiled.is_symlink())
+        self.assertFalse(md5_file(self.compiled).is_symlink())
+
+    async def test_a_folder_s_own_list_is_not_written_through_a_link(self) -> None:
+        self.f.excludes = ["node_modules"]
+        own = self.d._filters_of(self.f)[0]
+        own.parent.mkdir(parents=True, exist_ok=True)
+        victim = own.parent.parent / "victim.txt"
+        victim.write_text("mine\n")
+        own.unlink(missing_ok=True)
+        own.symlink_to(victim)
+        self.f.filters_md5 = filters.digest(self.d._filters_of(self.f)[1])
+        await self.start()
+        self.assertEqual(victim.read_text(), "mine\n")
+        self.assertFalse(own.is_symlink())
+
     async def test_an_updated_folder_carries_on_without_a_resync(self) -> None:
         # What the previous version left: bisync's md5 of filters.txt itself
         as_bisync_stored(paths.filters_file())

@@ -497,6 +497,40 @@ class Listings(unittest.TestCase):
         out = f"INFO  : {evil}: Copied (new)\n"
         self.assertEqual(self.record(out), [])
 
+    def test_nothing_is_recorded_when_a_name_could_pass_for_an_event(self) -> None:
+        """A folder another user named to end like rclone's notice: rclone prints
+        `notes.md: Copied (x: Made directory ...)`, which reads as notes.md copied."""
+        later = "2026-12-13T12:05:00.123456789+0100"
+        evil = "notes.md: Copied (x"
+        self.stopped(
+            cloud=[line("notes.md", 1)],
+            local=[line("notes.md", 1)],
+            cloud_then=[line("notes.md", 1), line(evil, 0, later)],
+            local_then=[line("notes.md", 2, later)],
+        )
+        out = f"INFO  : {evil}: Made directory with metadata (mtime=2026-12-13)\n"
+        self.assertEqual(self.record(out), [])
+        self.assertEqual(
+            self.record("INFO  : notes.md: Copied (new)\n"),
+            [],
+            "nor when the output is right: a name like that makes it unreadable",
+        )
+
+    def test_a_planted_temp_link_is_not_followed(self) -> None:
+        later = "2026-12-13T12:05:00.123456789+0100"
+        self.stopped(
+            cloud=[line("up", 1)],
+            local=[line("up", 1)],
+            cloud_then=[line("up", 1)],
+            local_then=[line("up", 2, later)],
+        )
+        victim = self.work / "victim"
+        victim.write_text("mine\n")
+        for p in self.work.glob("*.lst*"):
+            p.with_name(p.name + ".tmp").symlink_to(victim)
+        self.assertEqual(self.record("INFO  : up: Copied (new)\n"), ["up"])
+        self.assertEqual(victim.read_text(), "mine\n")
+
     def test_lines_it_cannot_read_are_kept(self) -> None:
         later = "2026-12-13T12:05:00.123456789+0100"
         self.stopped(

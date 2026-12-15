@@ -260,8 +260,9 @@ class SyncingMixin(DaemonCore):
         link = await self.fs(_ensure_link, f.id, f.local, timeout=5)
         filters_path, filters_text = self._filters_of(f)
         if f.excludes:
+            # guacd's own copy of the folder's list: never written through a link
             await self.fs(
-                _write_if_changed, filters_path, filters_text.encode(), timeout=5
+                _write_if_changed, filters_path, filters_text.encode(), False, timeout=5
             )
         f.run_filters_md5 = filters.digest(filters_text)
         rclone_filters = await self.fs(

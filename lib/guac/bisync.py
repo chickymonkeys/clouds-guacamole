@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
+from .config import atomic_writer
+
 # The log level opens the line, after the date and time if any: a file name can say anything
 _ERROR_LINE_RE = re.compile(r"^[\d/:. ]*ERROR\s*:\s*(.*)$", re.MULTILINE)
 # Each ends there, or goes on with ": " or " (": in a file name, the same words may go on
@@ -261,13 +263,13 @@ def _write(path: Path, listing: _Listing) -> None:
     """Lines keep their order, new ones last: bisync reads a listing into a map. So does the
     file's time: restore_listings and record_copies tell bisync's own writes apart by it."""
     st = path.stat()
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
-        fh.writelines(text + "\n" for text in listing.head)
-        fh.writelines(text + "\n" for text in listing.lines.values())
-        fh.writelines(text + "\n" for text in listing.other)
-    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
-    os.replace(tmp, path)
+    text = "".join(
+        line + "\n" for line in (*listing.head, *listing.lines.values(), *listing.other)
+    )
+    with atomic_writer(path, "wb") as fh:
+        fh.write(text.encode("utf-8", "surrogateescape"))
+        fh.flush()
+        os.utime(fh.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 def read_listing(path: Path) -> dict[str, Entry]:
@@ -283,11 +285,15 @@ def read_listing(path: Path) -> dict[str, Entry]:
 # What rclone did with a file, in rclone's own spacing: the name starts after exactly ": ",
 # and may end in spaces
 _FILE_EVENT_RE = re.compile(
-    r"^[\d/:. ]*INFO +: (.+): (Copied|Moved|Deleted|Removing failed copy)(?: \([^)]*\))?$",
+    r"^[\d/:. ]*INFO +: (.+): (Copied|Moved|Deleted|Removing failed copy)"
+    r"(?: \([A-Za-z ,-]+\))?$",
     re.MULTILINE,
 )
 # A line break in a name as Go quotes it: \n or \r after an even run of backslashes
 _LINE_BREAK_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[nr]")
+# A name that holds what follows a name in a notice: rclone prints a folder named
+# `a: Copied (x` made as `a: Copied (x: Made directory ...)`, which reads as a copied
+_EVENT_IN_NAME_RE = re.compile(r": (?:Copied|Moved|Deleted|Removing failed copy)")
 
 
 def _file_events(output: str) -> dict[str, list[str]]:
@@ -357,8 +363,11 @@ def record_copies(workdir: Path, output: str) -> list[str]:
     if not events:
         return []
     l1, l2, n1, n2 = (_read(p) for p in (l1_path, l2_path, n1_path, n2_path))
-    if any(_LINE_BREAK_RE.search(q) for q in (*n1.lines, *n2.lines)):
-        return []  # a name holding a line break could pass for a line of the output
+    if any(
+        _LINE_BREAK_RE.search(q) or _EVENT_IN_NAME_RE.search(q)
+        for q in (*n1.lines, *n2.lines)
+    ):
+        return []  # a name that could pass for a line of the output, or end one
     forms: dict[int, dict[str, set[str]]] = {}
 
     def other_form(listings: tuple[_Listing, ...], q: str) -> bool:

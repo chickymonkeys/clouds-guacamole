@@ -186,14 +186,16 @@ def _rclone_filters(fid: str, rules: str, source: Path) -> Path:
     out = compiled_filters.compile_rules(rules).encode() if exact else data
     path = paths.rclone_filters_file(fid)
     md5 = _md5_file(path)
+    if md5.is_symlink():
+        md5.unlink()  # never ours, and bisync would write through it at its next resync
     if not md5.exists():
         # The first sync since the update: bisync's md5 is the previous version's, of source
         if _stored_md5(source) == _md5(data):
-            _write_if_changed(md5, _md5(out).encode())
+            _write_if_changed(md5, _md5(out).encode(), follow_link=False)
     elif exact and _compiled_rules(path) == filters.digest(rules):
         # The same rules compiled anew
-        _write_if_changed(md5, _md5(out).encode())
-    _write_if_changed(path, out)
+        _write_if_changed(md5, _md5(out).encode(), follow_link=False)
+    _write_if_changed(path, out, follow_link=False)
     return path
 
 
@@ -219,14 +221,15 @@ def _md5(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
 
 
-def _write_if_changed(path: Path, data: bytes) -> None:
-    """Write a file in place of the old one, only when it changed."""
+def _write_if_changed(path: Path, data: bytes, follow_link: bool = True) -> None:
+    """Write a file in place of the old one, only when it changed. Without follow_link, as
+    for guacd's own files, a symlink at path is replaced, never written through."""
     try:
-        if path.read_bytes() == data:
+        if (follow_link or not path.is_symlink()) and path.read_bytes() == data:
             return
     except OSError:
         pass
-    config.write_bytes_atomic(path, data)
+    config.write_bytes_atomic(path, data, follow_link)
 
 
 def _md5_file(filters_file: Path) -> Path:

@@ -82,7 +82,7 @@ def new_id() -> str:
 
 
 @contextmanager
-def _atomic_writer(path: Path, mode: str = "w"):
+def atomic_writer(path: Path, mode: str = "w"):
     """A private, exclusively created sibling; never follow a predictable .tmp link."""
     paths.ensure_private_dir(path.parent)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -98,7 +98,7 @@ def _atomic_writer(path: Path, mode: str = "w"):
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
-    with _atomic_writer(path) as f:
+    with atomic_writer(path) as f:
         json.dump(data, f, indent=2, sort_keys=True)
         f.write("\n")
 
@@ -107,10 +107,12 @@ def write_text_atomic(path: Path, text: str) -> None:
     write_bytes_atomic(path, text.encode("utf-8"))
 
 
-def write_bytes_atomic(path: Path, data: bytes) -> None:
-    # Through a symlink (filters.txt kept with dotfiles) the file it points to is replaced
-    path = Path(os.path.realpath(path))
-    with _atomic_writer(path, "wb") as f:
+def write_bytes_atomic(path: Path, data: bytes, follow_link: bool = True) -> None:
+    """follow_link: through a symlink (filters.txt kept with dotfiles) the file it points
+    to is replaced. guacd's own files never follow one: a link there is replaced itself."""
+    if follow_link:
+        path = Path(os.path.realpath(path))
+    with atomic_writer(path, "wb") as f:
         f.write(data)
 
 

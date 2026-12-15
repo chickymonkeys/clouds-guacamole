@@ -78,7 +78,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             item
             for item in _list(
                 ask,
-                f"'{parent}' in parents and name = '{_quoted(name)}'",
+                f"'{_quoted(parent)}' in parents and name = '{_quoted(name)}'",
                 "id,name,mimeType,parents,resourceKey",
                 give_up,
             )
@@ -95,7 +95,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
     inside, todo, group_size = {parent}, [parent], _GROUP
     while todo:
         group, todo = todo[:group_size], todo[group_size:]
-        q = " or ".join(f"'{i}' in parents" for i in group)
+        q = " or ".join(f"'{_quoted(i)}' in parents" for i in group)
         fields = "id,mimeType,resourceKey"
         items = list(_list(ask, f"({q})", fields, give_up))
         if not items and len(group) > 1:
@@ -104,7 +104,7 @@ def listed(ask: Ask, path: str, give_up: Callable[[], bool]) -> FolderIds | None
             items = [
                 i
                 for one in group
-                for i in _list(ask, f"'{one}' in parents", fields, give_up)
+                for i in _list(ask, f"'{_quoted(one)}' in parents", fields, give_up)
             ]
             if items:
                 # Not just empty folders, then, but the bug: as rclone does, every
