@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from collections.abc import Callable
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +39,27 @@ IDS = drive_changes.FolderIds(
     {"top": ("Top", frozenset({"r"}))},
     frozenset({("r", "top"), ("top", "f")}),
 )
+
+
+def lists_until_given_up(give_up: Any) -> object:
+    """A listing that goes on until it is given up on (5 s at most)."""
+    stop = time.monotonic() + 5
+    while not give_up() and time.monotonic() < stop:
+        time.sleep(0.01)
+    raise cloud_changes.CloudError("given up")
+
+
+async def until(
+    cond: Callable[[], object], secs: float, each: Callable[[], Any] | None = None
+) -> bool:
+    """Whether cond() held within secs, awaiting each() before every look."""
+    stop = time.monotonic() + secs
+    while True:
+        if each is not None:
+            await each()
+        if cond() or time.monotonic() > stop:
+            return bool(cond())
+        await asyncio.sleep(0.01)
 
 
 class Feed:
@@ -579,10 +601,15 @@ class DriveIds(Probing):
 
     async def listed(self, times: int = 1) -> None:
         """Until the cloud was asked times for listings, or the test fails."""
-        stop = time.monotonic() + 5
-        while self.feed.calls.count("list") < times:
-            self.assertLess(time.monotonic(), stop, "never listed")
-            await asyncio.sleep(0.01)
+        listed = await until(lambda: self.feed.calls.count("list") >= times, 5)
+        self.assertTrue(listed, "never listed")
+
+    async def listing_started(self) -> None:
+        """a's timer is up, the cloud says it changed: its listing is under way."""
+        self.feed.answer = "changed"
+        self.f.next_due = time.time() - 1
+        await self.d._start_due_folders()
+        await self.listed()
 
     async def changed_in_the_cloud(self) -> list[str]:
         """A timed check the cloud says is needed, run: what was asked for it."""
@@ -634,17 +661,8 @@ class DriveIds(Probing):
         self.assertIn("list", await self.changed_in_the_cloud(), "but a routine one")
 
     async def test_an_edit_ends_the_listing_and_its_sync_starts(self) -> None:
-        def listing(give_up: Any) -> object:
-            stop = time.monotonic() + 5
-            while not give_up() and time.monotonic() < stop:
-                time.sleep(0.01)
-            raise cloud_changes.CloudError("given up")
-
-        self.feed.listing = listing
-        self.feed.answer = "changed"
-        self.f.next_due = time.time() - 1
-        await self.d._start_due_folders()
-        await self.listed()
+        self.feed.listing = lists_until_given_up
+        await self.listing_started()
         self.d._mark_folder_dirty(self.f, time.time() - 60)
         started = time.monotonic()
         with self.assertNoLogs("guac", "INFO"):
@@ -685,10 +703,7 @@ class DriveIds(Probing):
             raise cloud_changes.CloudError("given up")
 
         self.feed.listing = listing
-        self.feed.answer = "changed"
-        self.f.next_due = time.time() - 1
-        await self.d._start_due_folders()
-        await self.listed()
+        await self.listing_started()
         self.d._mark_folder_dirty(self.f, time.time() - 60)
         started = time.monotonic()
         with self.assertNoLogs("guac", "INFO"):
@@ -700,17 +715,8 @@ class DriveIds(Probing):
     async def test_a_write_while_it_lists_ends_it_and_its_sync_starts(self) -> None:
         """A file written and still open: no close, so not dirty, but the cursor goes."""
 
-        def listing(give_up: Any) -> object:
-            stop = time.monotonic() + 5
-            while not give_up() and time.monotonic() < stop:
-                time.sleep(0.01)
-            raise cloud_changes.CloudError("given up")
-
-        self.feed.listing = listing
-        self.feed.answer = "changed"
-        self.f.next_due = time.time() - 1
-        await self.d._start_due_folders()
-        await self.listed()
+        self.feed.listing = lists_until_given_up
+        await self.listing_started()
         self.d._forget_cursor(self.f)  # as IN_MODIFY does
         started = time.monotonic()
         with self.assertNoLogs("guac", "INFO"):
@@ -786,37 +792,27 @@ class ListingSlots(Probing):
         self.d.remotes["Cloud"]["type"] = "drive"
         self.feed.answer = "changed"
 
-        def listing(give_up: Any) -> object:
-            stop = time.monotonic() + 5
-            while not give_up() and time.monotonic() < stop:
-                time.sleep(0.01)
-            raise cloud_changes.CloudError("given up")
+        self.feed.listing = lists_until_given_up
 
-        self.feed.listing = listing
-
-    def listing(self) -> list[str]:
+    def listing_folders(self) -> list[str]:
         return sorted(f.id for f in self.d.folders.values() if f.asking_cloud == "list")
 
     async def start_routine_checks(self, *fids: str) -> None:
         for fid in fids:
             self.d.folders[fid].next_due = time.time() - 1
         lists = min(len(fids), probing.MAX_LISTINGS)
-        stop = time.monotonic() + 2
-        while len(self.listing()) < lists and time.monotonic() < stop:
-            await self.d._start_due_folders()
-            await asyncio.sleep(0.01)
+        await until(
+            lambda: len(self.listing_folders()) >= lists, 2, self.d._start_due_folders
+        )
 
     async def test_an_edit_elsewhere_never_waits_for_listings(self) -> None:
         """The review's case (test_slots.py), with the listings running for real."""
         await self.start_routine_checks("a", "b", "c")
-        self.assertEqual(len(self.listing()), 2, "two at most")
+        self.assertEqual(len(self.listing_folders()), 2, "two at most")
         d = self.d.folders["d"]
         self.d._mark_folder_dirty(d, time.time() - 60)
-        stop = time.monotonic() + 1
-        while not d.job_id and time.monotonic() < stop:
-            await self.d._start_due_folders()
-            await asyncio.sleep(0.01)
-        self.assertTrue(d.job_id, "d's edit syncs while two folders list")
+        synced = await until(lambda: d.job_id, 1, self.d._start_due_folders)
+        self.assertTrue(synced, "d's edit syncs while two folders list")
         self.assertEqual(self.feed.calls.count("list"), 2)
         self.assertIn(
             "bisync c", self.feed.calls, "the third checked without a listing"
@@ -845,7 +841,7 @@ class ListingSlots(Probing):
                 self.feed.answer = "changed"
                 self.feed.calls.clear()
                 await self.start_routine_checks("a")
-                self.assertEqual(self.listing(), ["a"])
+                self.assertEqual(self.listing_folders(), ["a"])
                 hold()
                 started = time.monotonic()
                 with self.assertNoLogs("guac", "INFO"):
