@@ -102,9 +102,8 @@ class WatchingMixin(DaemonCore):
         whole = top == local
 
         def walk() -> tuple[tuple[int, int] | None, list[str], bool]:
-            return _local_id(top) if whole else None, *_collect_dirs(
-                top, MAX_WATCH_DIRS, skip
-            )
+            local_id = _local_id(top) if whole else None
+            return local_id, *_collect_dirs(top, MAX_WATCH_DIRS, skip)
 
         try:
             local_id, dirs, complete = await self.fs(walk, timeout=120)
