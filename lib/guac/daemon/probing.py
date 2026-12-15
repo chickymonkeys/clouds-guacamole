@@ -6,9 +6,10 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
-from .. import cloud_changes
+from .. import cloud_changes, drive_changes
 from .common import Cursor, Folder
 from .core import DaemonCore
 from .fsops import _watches_see_all
@@ -21,6 +22,18 @@ log = logging.getLogger("guac")
 # However quiet the probes, a folder is listed in full this often: no feed is trusted forever
 FULL_CHECK_MAX = 6 * 3600.0
 CLOUD_TIMEOUT = 10.0  # longer, and the check runs in full rather than wait
+# A probe reading a busy Drive's pages one after another stops after this, well within
+# CLOUD_TIMEOUT: the rest count as a change, and the probes' slot it holds is free again
+PROBE_READING = 5.0
+# Listing a Drive folder's items, a few seconds per thousand: longer, and its next probe goes
+# by the whole Drive. The largest kept so far, about 6000 items, took 16-18 s
+LIST_TIMEOUT = 60.0
+# How often a listing under way is asked whether it is still wanted: the page it waits for
+# may take long, and the sync it holds up need not wait for it
+LIST_POLL = 0.25
+# Listings under way at once. They hold no sync slot (a sync of local edits never waits for
+# one, the folder's own or another's), nor a probe's
+MAX_LISTINGS = 2
 
 
 class ProbingMixin(DaemonCore):
@@ -131,17 +144,111 @@ class ProbingMixin(DaemonCore):
                         _reason(e),
                     )
                     f.next_cursor = Cursor("", at)
+                cursor = f.next_cursor
+                if cursor.value and self._will_list(f):
+                    f.asking_cloud = "list"  # its sync slot free meanwhile
+                    cursor.ids = await self._list_ids(f, cursor, acct)
+                    if f.next_cursor is None:
+                        # Forgotten while it listed (a write, a sync asked for): the sync
+                        # goes now, and its next check in full. Not another cursor, and
+                        # another listing, for every write of a file held open
+                        f.next_cursor = Cursor("", at)
         finally:
             f.asking_cloud = ""
             self.wake()
+
+    def _will_list(self, f: Folder) -> bool:
+        """Whether f's Drive items are listed after its cursor is taken, for its next probe
+        to count their changes only, not any in the Drive. That takes seconds: only a routine
+        check waits for it, not local edits, a sync asked for, a first sync or a resync.
+        Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this time.
+        Nor a folder whose last listing took too long or was of no use, for FULL_CHECK_MAX:
+        each try would cost its sync a wait, and Drive calls, for nothing. A Dropbox cursor
+        is for the folder already."""
+        return (
+            self.remotes.get(f.remote, {}).get("type") == "drive"
+            and f.initialized
+            and not (f.dirty_since or f.asked_for or f.resync_reason or f.force_next)
+            and f.list_again_at <= time.time()
+            and sum(g.asking_cloud == "list" for g in self.folders.values())
+            < MAX_LISTINGS
+        )
+
+    async def _list_ids(
+        self: "Daemon", f: Folder, cursor: Cursor, acct: cloud_changes.Account
+    ) -> drive_changes.FolderIds | None:
+        """f's Drive items, for cursor, or None: its next probe then goes by the whole Drive.
+        A local edit or cursor forgotten ends the listing, so that the sync it holds up
+        starts, and so does f removed, paused or offline: no sync follows."""
+        started = time.monotonic()
+        deadline = started + LIST_TIMEOUT
+
+        def unwanted() -> bool:
+            return bool(
+                f.dirty_since
+                or f.next_cursor is not cursor
+                or self.folders.get(f.id) is not f
+                or self._sync_held(f)
+            )
+
+        def give_up() -> bool:  # asked from the listing's thread, between pages
+            return unwanted() or time.monotonic() > deadline
+
+        # Not in the probes' two slots either: none waits its turn behind it
+        listing = asyncio.ensure_future(
+            self._cloud(
+                acct.folder_ids, f.path, give_up, timeout=LIST_TIMEOUT, pooled=False
+            )
+        )
+        try:
+            # Not waited for once unwanted: its thread ends at the next page
+            while not (await asyncio.wait({listing}, timeout=LIST_POLL))[0]:
+                if unwanted():
+                    return None
+            ids = listing.result()
+            # Edited in its last wait: what the sync uploads now isn't listed
+            if unwanted():
+                return None
+            if ids is None:  # a shortcut, a name not unique: not for hours, either
+                f.list_again_at = time.time() + FULL_CHECK_MAX
+        except Exception as e:  # noqa: BLE001 - whatever it was, the sync runs
+            if not unwanted():
+                too_long = isinstance(e, asyncio.TimeoutError) or (
+                    time.monotonic() > deadline
+                )
+                log.info(
+                    "sync %s: could not list its items in Drive (%s); its next check "
+                    "runs if anything in the Drive changed%s",
+                    f.id,
+                    _reason(e, LIST_TIMEOUT),
+                    ", and it isn't listed again for 6 h" if too_long else "",
+                )
+                if too_long:
+                    f.list_again_at = time.time() + FULL_CHECK_MAX
+            return None
+        finally:
+            listing.cancel()  # nothing, once it is done
+        log.debug(
+            "sync %s: Drive items listed in %.1f s: %s",
+            f.id,
+            time.monotonic() - started,
+            len(ids.inside) if ids else "of no use (shortcut, name not unique)",
+        )
+        return ids
 
     async def _probe(self: "Daemon", f: Folder, acct: cloud_changes.Account) -> bool:
         """Whether f's check was skipped."""
         cursor = f.cursor
         if cursor is None or not await self._inotify_sees_all(f):
             return False
+        started = time.monotonic()
         try:
-            new = await self._cloud(acct.probe, cursor.value)
+            new = await self._cloud(
+                acct.probe,
+                cursor.value,
+                cursor.ids,
+                lambda: time.monotonic() - started > PROBE_READING,
+            )
         except Exception as e:  # noqa: BLE001 - whatever it was, the check runs in full
             log.info(
                 "sync %s: the cloud could not say what changed (%s); checking in full",
@@ -158,7 +265,7 @@ class ProbingMixin(DaemonCore):
             return False
         # It moves on, but keeps when it was first taken: what vouches for the local side
         # must be older than that
-        f.cursor = Cursor(new, cursor.at)
+        f.cursor = Cursor(new, cursor.at, cursor.ids)
         if not await self._inotify_sees_all(f):  # again, right before skipping
             return False
         now = time.time()
@@ -192,10 +299,18 @@ class ProbingMixin(DaemonCore):
         self._watch_folder(f)
         return False
 
-    async def _cloud(self, fn: Callable[..., Any], *args: Any) -> Any:
-        """A call to the cloud on a thread of its own, two at a time. Not in fs_pool, whose
-        timeouts mean a folder is missing, nor in any pool: Python waits for a pool's threads
-        before it exits, and a call that hangs (DNS ignores timeouts) would hold up guacd's."""
+    async def _cloud(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float | None = None,
+        pooled: bool = True,
+    ) -> Any:
+        """A call to the cloud on a thread of its own, given up on after CLOUD_TIMEOUT unless
+        timeout says otherwise. Pooled, it waits for one of the two slots probes share. The
+        thread is in no thread pool: fs_pool's timeouts mean a folder is missing, and Python
+        waits for a pool's threads before it exits, so a call that hangs (DNS ignores
+        timeouts) would hold up guacd's."""
         loop = asyncio.get_running_loop()
         answer: asyncio.Future[Any] = loop.create_future()
 
@@ -208,7 +323,7 @@ class ProbingMixin(DaemonCore):
                 answer.set_exception(error)
 
         def run() -> None:
-            with self._cloud_slots:
+            with self._cloud_slots if pooled else nullcontext():
                 if answer.done() or self._stop.is_set():
                     return  # given up on while it waited its turn
                 try:
@@ -221,13 +336,16 @@ class ProbingMixin(DaemonCore):
                 pass  # the loop is closed: guacd is exiting
 
         threading.Thread(target=run, name="cloud", daemon=True).start()
-        return await asyncio.wait_for(answer, CLOUD_TIMEOUT)
+        return await asyncio.wait_for(
+            answer, CLOUD_TIMEOUT if timeout is None else timeout
+        )
 
 
-def _reason(e: BaseException) -> str:
-    """Safe to log: cloud_changes errors carry no secrets, anything else only its kind."""
+def _reason(e: BaseException, timeout: float | None = None) -> str:
+    """Safe to log: cloud_changes errors carry no secrets, anything else only its kind. A
+    call given up on says after how long: CLOUD_TIMEOUT unless timeout says otherwise."""
     if isinstance(e, cloud_changes.CloudError):
         return str(e)
     if isinstance(e, asyncio.TimeoutError):
-        return f"no answer in {CLOUD_TIMEOUT:.0f} s"
+        return f"no answer in {CLOUD_TIMEOUT if timeout is None else timeout:.0f} s"
     return type(e).__name__

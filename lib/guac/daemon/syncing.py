@@ -314,7 +314,7 @@ class SyncingMixin(DaemonCore):
         # A change while bisync was being asked may have come after it looked
         f.dirty_during_run = f.last_event != seen
         f.followup_only = False
-        f.force_next = False
+        f.force_next = f.asked_for = False
         log.info(
             "sync %s (%s:%s) started%s",
             f.id,
@@ -449,6 +449,7 @@ class SyncingMixin(DaemonCore):
                 f.last_event = now + FOLLOWUP_DEBOUNCE - DEBOUNCE
                 f.followup_only = True
             if rerun:
+                f.asked_for = True
                 self._skip_settling(f)
             self._ensure_watching(f)
             log.info(

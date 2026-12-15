@@ -2,31 +2,28 @@
 
 rclone offers no change feed (no rc command, no backend command), so this calls the providers'
 own change APIs with the remote's OAuth client and token from rclone.conf: on Dropbox a cursor
-for one folder and everything under it, on Drive a page token for the whole account. rclone.conf
-is only ever read, and only for the client and the refresh token: the access token used is
-this module's own, kept in memory and refreshed when it expires (about hourly). No error raised
-here carries a token, a secret or anything the cloud answered, and nothing here logs.
+for one folder and everything under it, on Drive a page token for the whole account, read
+for the account or for one folder (drive_changes). rclone.conf is only ever read, and
+only for the client and the refresh token: the access token used is this module's own, kept
+in memory and refreshed when it expires (about hourly). No error raised here carries a token,
+a secret or anything the cloud answered, and nothing here logs.
 """
 
 import configparser
 import hashlib
-import http.client
 import json
 import os
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-# For each socket operation, not the whole call, which may also refresh the token and, on
-# Dropbox, first ask whose space it is: several times that. guacd's own wait
-# (probing.CLOUD_TIMEOUT) bounds the whole; this keeps a call given up on from holding its
-# thread for long
-HTTP_TIMEOUT = 8.0
+from . import drive_changes
+from .cloud_api import GET, Ask, CloudError, request
+
 # A remote with any other option (team_drive, root_folder_id, another scope, root namespace,
 # ...) may see the cloud differently from the one feed asked here: it keeps its timed full
 # checks. scope = drive is rclone's default, and what guac writes for every Drive it adds
@@ -37,38 +34,9 @@ _TOKEN_URLS = {
     "dropbox": "https://api.dropboxapi.com/oauth2/token",
 }
 KINDS = frozenset(_TOKEN_URLS)  # the rclone remote types asked here
-_DRIVE = "https://www.googleapis.com/drive/v3/changes"
 _DROPBOX = "https://api.dropboxapi.com/2/files/list_folder/"
 _DROPBOX_ACCOUNT = "https://api.dropboxapi.com/2/users/get_current_account"
-_GET: Any = object()  # a call with no body
-# (url, body=_GET) -> the cloud's answer, asked with the access token
-Ask = Callable[..., dict[str, Any]]
-# Every change the account can see, wherever it is: a shortcut's target may be elsewhere
-_DRIVE_SCOPE = {
-    "includeItemsFromAllDrives": "true",
-    "supportsAllDrives": "true",
-    "restrictToMyDrive": "false",
-    "includeRemoved": "true",
-}
 _EARLY = 60.0  # an access token this close to expiring is refreshed first
-
-
-class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """The bearer token would go along to wherever a redirect points: any 3xx is an error."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirects)
-
-
-class CloudError(Exception):
-    """The cloud couldn't say. The message is only a status or a kind of failure."""
-
-    def __init__(self, message: str, status: int = 0):
-        super().__init__(message)
-        self.status = status  # the HTTP status the cloud refused with, if it did
 
 
 class Account:
@@ -97,34 +65,52 @@ class Account:
         """A cursor for the cloud as it is now: on Dropbox for path and below, on Drive for
         the whole account."""
         kind, ask, ident = self._session()
-        if kind == "dropbox":
-            ans = ask(
-                _DROPBOX + "get_latest_cursor",
-                {
-                    "path": f"/{path}" if path else "",
-                    "recursive": True,
-                    "include_deleted": True,
-                    "include_mounted_folders": True,
-                },
-            )
-            cursor = ans.get("cursor")
-        else:
-            query = urllib.parse.urlencode({"supportsAllDrives": "true"})
-            cursor = ask(f"{_DRIVE}/startPageToken?{query}").get("startPageToken")
+        if kind == "drive":
+            return f"{ident}:{drive_changes.start(ask)}"
+        ans = ask(
+            _DROPBOX + "get_latest_cursor",
+            {
+                "path": f"/{path}" if path else "",
+                "recursive": True,
+                "include_deleted": True,
+                "include_mounted_folders": True,
+            },
+        )
+        cursor = ans.get("cursor")
         if not isinstance(cursor, str) or not cursor:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
 
-    def probe(self, cursor: str) -> str | None:
-        """The cursor to keep if nothing changed since cursor, None if something did.
+    def probe(
+        self,
+        cursor: str,
+        folder: drive_changes.FolderIds | None = None,
+        give_up: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """The cursor to keep if nothing changed since cursor, None if something did: on
+        Drive, given the folder's IDs as listed after cursor was taken, in that folder only.
         CloudError when the cloud can't tell, for whatever reason."""
         kind, ask, ident = self._session()
         own, _, value = cursor.partition(":")
         if own != ident:
             # Signed in again, perhaps as someone else: this cursor says nothing about it
             raise CloudError("the account changed")
-        new = (_dropbox_since if kind == "dropbox" else _drive_since)(ask, value)
+        if kind == "dropbox":
+            new = _dropbox_since(ask, value)
+        else:
+            new = drive_changes.since(ask, value, folder, give_up)
         return None if new is None else f"{ident}:{new}"
+
+    def folder_ids(
+        self, path: str, give_up: Callable[[], bool]
+    ) -> drive_changes.FolderIds | None:
+        """The Drive folder at path listed, for probe: drive_changes.listed. Only ever with
+        a Drive's token: the remote may have been made again, as another kind, since the
+        daemon last looked."""
+        kind, ask, _ = self._session()
+        if kind != "drive":
+            raise CloudError("not a Drive")
+        return drive_changes.listed(ask, path, give_up)
 
     def _session(self) -> tuple[str, Ask, str]:
         """The remote's type, how to ask it, and who it signs in as."""
@@ -150,16 +136,16 @@ class Account:
         if not home:
             raise CloudError("a Dropbox team space")
 
-    def _ask(self, bearer: str, url: str, body: Any = _GET) -> dict[str, Any]:
+    def _ask(self, bearer: str, url: str, body: Any = GET) -> dict[str, Any]:
         """One call, body sent as JSON in a POST (None as null, as Dropbox wants for no
         arguments). An access token the cloud refuses isn't used again."""
         headers = {"Authorization": f"Bearer {bearer}"}
         data = None
-        if body is not _GET:
+        if body is not GET:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode()
         try:
-            return _request(urllib.request.Request(url, data=data, headers=headers))
+            return request(urllib.request.Request(url, data=data, headers=headers))
         except CloudError as e:
             if e.status == 401:
                 self._forget_access(bearer)
@@ -248,7 +234,7 @@ def _refresh(conf: dict[str, Any]) -> tuple[str, float]:
             "client_secret": conf["client_secret"],
         }
     ).encode()
-    ans = _request(
+    ans = request(
         urllib.request.Request(
             _TOKEN_URLS[conf["type"]],
             data=body,
@@ -278,43 +264,3 @@ def _dropbox_since(ask: Ask, cursor: str) -> str | None:
     if ans.get("has_more") is not False or not isinstance(new, str) or not new:
         raise CloudError("unexpected answer")
     return new
-
-
-def _drive_since(ask: Ask, token: str) -> str | None:
-    query = urllib.parse.urlencode(
-        {
-            "pageToken": token,
-            "pageSize": "1",
-            "fields": "newStartPageToken,changes(fileId)",
-            **_DRIVE_SCOPE,
-        }
-    )
-    ans = ask(f"{_DRIVE}?{query}")
-    changes, new = ans.get("changes", []), ans.get("newStartPageToken")
-    if not isinstance(changes, list):
-        raise CloudError("unexpected answer")
-    if changes:
-        return None
-    if not isinstance(new, str) or not new:
-        raise CloudError("unexpected answer")  # an empty page with more to come
-    return new
-
-
-def _request(req: urllib.request.Request) -> dict[str, Any]:
-    try:
-        with _OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:
-            raw = resp.read(1 << 20)
-    except urllib.error.HTTPError as e:
-        e.close()
-        raise CloudError(f"HTTP {e.code}", e.code) from None
-    # A URLError is an OSError; an answer cut short, or garbled, an HTTPException
-    except (OSError, http.client.HTTPException) as e:
-        reason = getattr(e, "reason", e)
-        raise CloudError(f"no answer ({type(reason).__name__})") from None
-    try:
-        ans = json.loads(raw)
-    except ValueError:
-        raise CloudError("unexpected answer") from None
-    if not isinstance(ans, dict):
-        raise CloudError("unexpected answer")
-    return ans

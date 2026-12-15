@@ -9,10 +9,13 @@ import os
 import re
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import util
 from ..rc import RcClient, RcError
+
+if TYPE_CHECKING:
+    from ..drive_changes import FolderIds
 
 log = logging.getLogger("guac")
 
@@ -131,6 +134,8 @@ class Cursor:
 
     value: str  # empty: it couldn't be read
     at: float  # time.monotonic(), as watched_since and modify_since it is compared with
+    # On Drive, the folder's items listed after value was read: only their changes count
+    ids: "FolderIds | None" = None
 
 
 @dataclass
@@ -182,6 +187,9 @@ class Folder:
         default_factory=list
     )  # files the running sync is transferring
     rerun: bool = False  # "sync now" was asked while a sync was already running
+    asked_for: bool = (
+        False  # its next sync was asked for: it waits for nothing it needn't
+    )
     stopping: bool = (
         False  # its running sync is winding down, and has no result to read
     )
@@ -203,7 +211,12 @@ class Folder:
     cursor: Cursor | None = None
     # The last sync that succeeded: last_sync also counts checks skipped since
     full_sync_at: float = 0.0
-    asking_cloud: str = ""  # "probe" or "cursor" while the cloud is being asked
+    # "probe", "cursor" or "list" (its Drive items, probing.MAX_LISTINGS) while the cloud is
+    # asked. Taking a cursor holds a sync slot: the sync follows at once
+    asking_cloud: str = ""
+    # time.time() before which its Drive items aren't listed again: the last listing took
+    # too long or was of no use (probing._will_list)
+    list_again_at: float = 0.0
 
 
 @dataclass
