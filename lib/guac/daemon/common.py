@@ -20,13 +20,17 @@ if TYPE_CHECKING:
 log = logging.getLogger("guac")
 
 TICK_ACTIVE = 1.0  # while anything transfers
-TICK_IDLE = 3.0  # a client is connected, nothing moving
-TICK_BACKGROUND = 10.0  # nobody watching
+TICK_IDLE = 3.0  # the panel was opened lately, nothing moving
+TICK_BACKGROUND = 10.0  # nobody looking: the bar's widget is connected all the time
+LOOKING = 5 * 60  # after the panel opens, someone is taken to be looking this long
 QUOTA_TTL = 30 * 60
 # Every source's recent files are scanned again at least this often: opening a file through
 # a mount sends no event, and a folder's events don't cover files sync leaves out
 RECENT_TTL = 60
 RECENT_FRESH = 10  # scanned this recently, a source isn't scanned again for the panel
+# A folder inotify watches in full is scanned when an event says it changed, and this often
+# all the same: what no event tells (a write through mmap, a hard link) shows up in time
+RECENT_WATCHED_TTL = 30 * 60
 RECENT_LIMIT = 12
 MAX_SYNC_JOBS = 3  # folders syncing at once, each in its own rclone process
 DEBOUNCE = 4.0  # quiet time after a local change before syncing it

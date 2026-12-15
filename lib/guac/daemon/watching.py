@@ -218,6 +218,7 @@ class WatchingMixin(DaemonCore):
             self._events_lost(now)  # with whatever was read before the error
             return
         touched: set[str] = set()
+        listed: set[str] = set()  # the recent files may be others, nothing to sync
         quieted: set[str] = set()
         for ev in events:
             if ev.mask & IN_Q_OVERFLOW:
@@ -246,11 +247,12 @@ class WatchingMixin(DaemonCore):
                     quieted.add(fid)
                     self._watch_modify(f, False)
                 continue
-            # Never-synced files and folders never wake the syncer
-            if ev.name and self._matcher(f).ignored(
-                _relative(os.path.join(dirpath, ev.name), f.local),
-                bool(ev.mask & IN_ISDIR),
-            ):
+            # Never-synced files and folders never wake the syncer. Such a file is still
+            # listed among the recent ones, unless it is hidden or in a hidden folder
+            rel = _relative(os.path.join(dirpath, ev.name), f.local) if ev.name else ""
+            if rel and self._matcher(f).ignored(rel, bool(ev.mask & IN_ISDIR)):
+                if not any(part.startswith(".") for part in rel.split("/")):
+                    listed.add(fid)
                 continue
             if ev.name and not ev.mask & IN_ISDIR and _IGNORED_EVENT_RE.match(ev.name):
                 # An editor's temp file doesn't wake it either. Its own rules may sync it
@@ -264,7 +266,7 @@ class WatchingMixin(DaemonCore):
                 self._update_watched_since(f)
             touched.add(fid)
             self._mark_folder_dirty(f, now)
-        for fid in touched:
+        for fid in touched | listed:
             # Saved, deleted or moved: its newest files may be others now
             self._recent_changed(f"folder:{fid}", 2)
         if touched:
