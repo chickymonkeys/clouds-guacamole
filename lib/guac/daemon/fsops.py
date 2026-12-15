@@ -78,9 +78,11 @@ def _list_dirs(path: str, limit: int) -> list[str]:
 
 def _collect_dirs(
     top: str, limit: int, skip: Callable[[str], bool] | None = None
-) -> list[str]:
+) -> tuple[list[str], bool]:
+    """top and the directories below it, parents first, and whether that is all of them."""
     found = []
     stack = [top]
+    complete = True
     while stack and len(found) < limit:
         d = stack.pop()
         found.append(d)
@@ -95,10 +97,12 @@ def _collect_dirs(
                         ):
                             stack.append(entry.path)
                     except OSError:
-                        continue
+                        complete = False
+        except FileNotFoundError:
+            continue  # gone meanwhile: nothing left to watch
         except OSError:
-            continue
-    return found
+            complete = False
+    return found, complete and not stack
 
 
 def _relative(path: str, top: str) -> str:

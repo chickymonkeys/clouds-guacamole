@@ -176,6 +176,13 @@ class Folder:
     stopping: bool = (
         False  # its running sync is winding down, and has no result to read
     )
+    # Watches (watching.py): none missed, unless watch_pending passes are still adding them,
+    # and since when every local change is seen (0: not now). Only a folder watched in full
+    # may skip a timed check (probing.py)
+    watch_complete: bool = False
+    watch_pending: int = 0
+    watched_since: float = 0.0
+    watch_retry_at: float = 0.0  # when to walk a folder watched only in part again
 
 
 @dataclass

@@ -339,7 +339,7 @@ class SyncHandling(SchedulerJobs):
 
     async def test_watching_folder_is_left_alone(self) -> None:
         watch = self.d._watch_folder = Mock()
-        self.f.watching = True
+        self.f.watching = self.f.watch_complete = True
         await self.start()
         await self.finish({"success": True})
         watch.assert_not_called()

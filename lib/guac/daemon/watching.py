@@ -15,6 +15,7 @@ from ..inotify import (
     IN_MOVE_SELF,
     IN_MOVED_TO,
     IN_Q_OVERFLOW,
+    IN_UNMOUNT,
     Inotify,
 )
 from .common import _IGNORED_EVENT_RE, MAX_WATCH_DIRS, Folder
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
     from . import Daemon
 
 log = logging.getLogger("guac")
+
+# A folder some directories of which can't be watched is walked again at most this often
+WATCH_RETRY = 3600.0
 
 
 class WatchingMixin(DaemonCore):
@@ -42,24 +46,55 @@ class WatchingMixin(DaemonCore):
         asyncio.get_running_loop().add_reader(self.inotify.fd, self._on_inotify)
 
     def _watch_folder(self: "Daemon", f: Folder) -> None:
-        self._spawn(self._add_watches(f.id, f.local))
+        # This pass looks at every directory again
+        f.watch_complete = True
+        self._watch_tree(f, f.local)
+
+    def _watch_tree(self: "Daemon", f: Folder, top: str) -> None:
+        """Watch top and below. Until that is done the folder isn't fully watched: counted
+        here, not in the task, which starts later."""
+        f.watch_pending += 1
+        self._watch_changed(f)
+        self._spawn(self._add_watches(f, top))
 
     def _ensure_watching(self: "Daemon", f: Folder) -> None:
         """Also a folder that went away and came back, which no first sync will rewatch. If
         it was moved, the watches that followed it there must go."""
-        if not f.watching and not f.watch_error:
+        if f.watch_error or f.watch_pending:
+            return
+        if not f.watching:
             self._unwatch_folder(f.id)
             self._watch_folder(f)
+        elif not f.watch_complete and time.time() >= f.watch_retry_at:
+            # A directory missed before may be watchable now: until then no check is skipped
+            self._watch_folder(f)
 
-    async def _add_watches(self: "Daemon", fid: str, top: str) -> None:
-        f = self.folders.get(fid)
-        if f is None or self.inotify is None:
-            if f is not None:
-                f.watch_error = "File watching is unavailable; syncing on a timer only"
-            return
+    def _watch_changed(self, f: Folder) -> None:
+        """Keep watched_since: since when no local change can have gone unseen."""
+        if not (f.watching and f.watch_complete and not f.watch_pending):
+            f.watched_since = 0.0
+        elif not f.watched_since:
+            f.watched_since = time.time()
+
+    async def _add_watches(self: "Daemon", f: Folder, top: str) -> None:
+        try:
+            complete = await self._watch_dirs(f, top)
+        finally:
+            f.watch_pending -= 1
+        if not complete:
+            f.watch_complete = False
+            if top == f.local:
+                f.watch_retry_at = time.time() + WATCH_RETRY
+        self._watch_changed(f)
+
+    async def _watch_dirs(self: "Daemon", f: Folder, top: str) -> bool:
+        """Whether every directory from top down now has a watch."""
+        if self.inotify is None:
+            f.watch_error = "File watching is unavailable; syncing on a timer only"
+            return False
         try:
             matcher, local = self._matcher(f), f.local
-            dirs = await self.fs(
+            dirs, complete = await self.fs(
                 _collect_dirs,
                 top,
                 MAX_WATCH_DIRS,
@@ -67,27 +102,35 @@ class WatchingMixin(DaemonCore):
                 timeout=120,
             )
         except (asyncio.TimeoutError, OSError):
-            return
-        wds = self._folder_wds.setdefault(fid, set())
+            return False
+        wds = self._folder_wds.setdefault(f.id, set())
         for d in dirs:
-            if fid not in self.folders:
-                return
+            if self.folders.get(f.id) is not f:
+                return False
             try:
                 wd = self.inotify.add_watch(d)
             except OSError as e:
                 if e.errno == errno.ENOSPC:
                     f.watch_error = "Too many folders to watch (raise fs.inotify.max_user_watches); syncing on a timer"
                     self.mark()
+                    complete = False
                     break
+                # One deleted since was seen going by its parent's watch
+                complete = complete and e.errno == errno.ENOENT
                 continue
-            self._wd[wd] = (fid, d)
+            self._wd[wd] = (f.id, d)
             wds.add(wd)
         was = f.watching
         f.watching = bool(wds)
         if f.watching != was:
             self.mark()
+        return complete
 
     def _unwatch_folder(self, fid: str) -> None:
+        f = self.folders.get(fid)
+        if f is not None:
+            f.watch_complete = False
+            self._watch_changed(f)
         for wd in self._folder_wds.pop(fid, set()):
             self._wd.pop(wd, None)
             if self.inotify is not None:
@@ -108,6 +151,10 @@ class WatchingMixin(DaemonCore):
         for ev in events:
             if ev.mask & IN_Q_OVERFLOW:
                 for f in self.folders.values():
+                    # A directory created meanwhile may have no watch: walked again after
+                    # the sync this sets off
+                    f.watch_complete = False
+                    self._watch_changed(f)
                     self._mark_folder_dirty(f, now)
                     self._recent_changed(f"folder:{f.id}", 2)
                 continue
@@ -115,14 +162,19 @@ class WatchingMixin(DaemonCore):
             if entry is None:
                 continue
             fid, dirpath = entry
+            f = self.folders.get(fid)
+            if ev.mask & IN_UNMOUNT and f is not None:
+                # What is there now is another filesystem's, and unwatched
+                f.watch_complete = False
+                self._watch_changed(f)
             if ev.mask & IN_IGNORED:
                 self._wd.pop(ev.wd, None)
                 self._folder_wds.get(fid, set()).discard(ev.wd)
                 continue
-            f = self.folders.get(fid)
             if f is None:
                 continue
-            if ev.name and _IGNORED_EVENT_RE.match(ev.name):
+            # A directory named like a temp file still syncs, and needs its watch
+            if ev.name and not ev.mask & IN_ISDIR and _IGNORED_EVENT_RE.match(ev.name):
                 continue
             # Never-synced files and folders never wake the syncer either
             if ev.name and self._matcher(f).ignored(
@@ -131,9 +183,10 @@ class WatchingMixin(DaemonCore):
             ):
                 continue
             if ev.mask & IN_ISDIR and ev.mask & (IN_CREATE | IN_MOVED_TO):
-                self._spawn(self._add_watches(fid, os.path.join(dirpath, ev.name)))
+                self._watch_tree(f, os.path.join(dirpath, ev.name))
             if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF) and dirpath == f.local:
                 f.watching = False
+                self._watch_changed(f)
             touched.add(fid)
             self._mark_folder_dirty(f, now)
         for fid in touched:
