@@ -77,6 +77,7 @@ class DaemonCore:
         self._boot_offset = self._boottime_offset()
         self._notified: dict[str, float] = {}
         self._backups_pruned = 0.0
+        self._backups_stale = True  # backup_files is counted again (periodic._maintain)
         self.backup_files = 0  # local files syncs replaced or deleted, kept in backups/
         self._filters_sig: Any = None
         self._global_filters = ""  # filters.txt as last read
@@ -91,6 +92,7 @@ class DaemonCore:
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._tick_now = asyncio.Event()
+        self._looked_at = -float("inf")  # time.monotonic() the panel last opened
 
     # ------------------------------------------------------------------ plumbing
 

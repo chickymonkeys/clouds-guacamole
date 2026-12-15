@@ -153,10 +153,13 @@ class CommandsMixin(DaemonCore):
 
     async def cmd_touch(self: "Daemon", args: dict[str, Any]) -> dict[str, Any]:
         """The panel opened: freshen cheap things now, stale quotas in the background."""
+        self._looked_at = time.monotonic()
+        self._tick_now.set()
         now = time.time()
         if now - self._recent_at > RECENT_FRESH:
             # Scan every source now: those scanned in the last few seconds are left out
             self._recent_at = 0.0
+        self._backups_stale = True
         for name in self.remotes:
             q = self.st["quota"].get(name)
             if q and now - q.get("at", 0) > 10 * 60 and not q.get("unsupported"):

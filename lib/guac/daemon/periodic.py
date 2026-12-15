@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Any
 from .. import config, filters, paths, recent, util
 from ..rc import RcError
 from .common import (
+    LOOKING,
     QUOTA_TTL,
     RECENT_FRESH,
     RECENT_LIMIT,
     RECENT_TTL,
+    RECENT_WATCHED_TTL,
     TICK_ACTIVE,
     TICK_BACKGROUND,
     TICK_IDLE,
@@ -36,18 +38,8 @@ class PeriodicMixin(DaemonCore):
 
     async def _ticker(self: "Daemon") -> None:
         while not self._stop.is_set():
-            active = (
-                any(f.job_id for f in self.folders.values())
-                or self.transfers.get("count", 0) > 0
-                or any(d.uploads for d in self.drives.values())
-            )
-            interval = (
-                TICK_ACTIVE
-                if active
-                else (TICK_IDLE if self.clients else TICK_BACKGROUND)
-            )
             try:
-                await asyncio.wait_for(self._tick_now.wait(), interval)
+                await asyncio.wait_for(self._tick_now.wait(), self._tick_interval())
             except asyncio.TimeoutError:
                 pass
             self._tick_now.clear()
@@ -57,6 +49,19 @@ class PeriodicMixin(DaemonCore):
                 await self._tick()
             except Exception:
                 log.exception("tick failed")
+
+    def _tick_interval(self) -> float:
+        """How long until the engine is asked again: often while anything moves, or while
+        someone may be looking at the panel; seldom else, which is nearly all the time."""
+        if (
+            any(f.job_id for f in self.folders.values())
+            or self.transfers.get("count", 0) > 0
+            or any(d.uploads for d in self.drives.values())
+        ):
+            return TICK_ACTIVE
+        if self.clients and time.monotonic() - self._looked_at < LOOKING:
+            return TICK_IDLE
+        return TICK_BACKGROUND
 
     async def _tick(self: "Daemon") -> None:
         now = time.time()
@@ -237,38 +242,44 @@ class PeriodicMixin(DaemonCore):
     async def _slow_loop(self: "Daemon") -> None:
         while not self._stop.is_set():
             await self._sleep(5)
-            if self.engine_state != "running":
-                continue
-            now = time.time()
             try:
-                if now >= self._recent_due and (
-                    now - self._recent_at >= RECENT_TTL or self._recent_due
-                ):
-                    await self._refresh_recent()
-                if self.online and not self.cfg["work_offline"]:
-                    await self._refresh_quotas(now)
-                # Read and hashed again only when the file was touched
-                sig = self._filters_signature()
-                if sig != self._filters_sig:
-                    self._filters_sig = sig
-                    self._global_filters_changed()
-                if now - self._backups_pruned > 6 * 3600:
-                    self._backups_pruned = now
-                    await self.fs(
-                        _prune_backups,
-                        str(paths.backup_root()),
-                        int(self.cfg.get("backup_days", 30)),
-                        timeout=120,
-                    )
-                # Cheap (a walk that stops at 10,000 files), and backups may change by hand
-                count = await self.fs(
-                    _count_files, str(paths.backup_root()), timeout=20
-                )
-                if count != self.backup_files:
-                    self.backup_files = count
-                    self.mark()
+                await self._maintain(time.time())
             except Exception:
                 log.exception("maintenance failed")
+
+    async def _maintain(self: "Daemon", now: float) -> None:
+        """What the slow loop looks at every few seconds. Most of it is due only now and
+        then: the rest of the time, a few comparisons and one stat."""
+        if self.engine_state != "running":
+            return
+        if now >= self._recent_due and (
+            now - self._recent_at >= RECENT_TTL or self._recent_due
+        ):
+            await self._refresh_recent()
+        if self.online and not self.cfg["work_offline"]:
+            await self._refresh_quotas(now)
+        # Read and hashed again only when the file was touched
+        sig = self._filters_signature()
+        if sig != self._filters_sig:
+            self._filters_sig = sig
+            self._global_filters_changed()
+        if now - self._backups_pruned > 6 * 3600:
+            self._backups_pruned = now
+            await self.fs(
+                _prune_backups,
+                str(paths.backup_root()),
+                int(self.cfg.get("backup_days", 30)),
+                timeout=120,
+            )
+            self._backups_stale = True
+        # Only when they may have changed: at start, after a sync that changed files or
+        # pruning, and when the panel opens (the user may have deleted some by hand)
+        if self._backups_stale:
+            self._backups_stale = False
+            count = await self.fs(_count_files, str(paths.backup_root()), timeout=20)
+            if count != self.backup_files:
+                self.backup_files = count
+                self.mark()
 
     def _filters_signature(self) -> Any:
         try:
@@ -396,8 +407,9 @@ class PeriodicMixin(DaemonCore):
 
     async def _refresh_recent(self) -> None:
         """Scan again the sources whose recent files changed, and once a minute all the
-        others, then merge them with what was last found in each. Scanning every synced
-        folder reads all their entries, tens of thousands: too much to do after every sync."""
+        others but folders watched in full, then merge them with what was last found in
+        each. Scanning every synced folder reads all their entries, tens of thousands: too
+        much to do after every sync, or every minute."""
         now = time.time()
         everything = now - self._recent_at >= RECENT_TTL
         sources: dict[str, Callable[[], list[dict[str, Any]]]] = {}
@@ -411,11 +423,22 @@ class PeriodicMixin(DaemonCore):
                     d.name,
                     RECENT_LIMIT,
                 )
+        # How old a source's last scan may be when every source is due: a folder whose
+        # every change sends an event is scanned on those, and only now and then otherwise
+        oldest: dict[str, float] = {}
         for f in self.folders.values():
             if f.initialized:
-                sources[f"folder:{f.id}"] = partial(
-                    recent.from_local_folder, f.local, f.remote, f.path, RECENT_LIMIT
+                key = f"folder:{f.id}"
+                sources[key] = partial(
+                    recent.from_local_folder,
+                    f.local,
+                    f.remote,
+                    f.path,
+                    RECENT_LIMIT,
+                    self._matcher(f).ignored_entry,
                 )
+                if f.watching and f.watch_complete and not f.watch_pending:
+                    oldest[key] = RECENT_WATCHED_TTL
         for key in set(self._recent_groups) - set(sources):
             del self._recent_groups[key]
         scan = {
@@ -423,7 +446,10 @@ class PeriodicMixin(DaemonCore):
             for key, fn in sources.items()
             if key in self._recent_stale
             or key not in self._recent_groups
-            or (everything and now - self._recent_groups[key][0] >= RECENT_FRESH)
+            or (
+                everything
+                and now - self._recent_groups[key][0] >= oldest.get(key, RECENT_FRESH)
+            )
         }
         self._recent_stale = set()
         if scan:

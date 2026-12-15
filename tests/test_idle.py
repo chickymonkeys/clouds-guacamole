@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
@@ -37,9 +37,9 @@ class IdleWork(MockedJobs):
         self.scanned: list[str] = []
         scan = recent.from_local_folder
 
-        def counted(local: str, remote: str, path: str, limit: int) -> list[dict]:
+        def counted(local: str, *args: Any) -> list[dict]:
             self.scanned.append(local)
-            return scan(local, remote, path, limit)
+            return scan(local, *args)
 
         spy = patch.object(recent, "from_local_folder", counted)
         spy.start()
@@ -121,14 +121,50 @@ class IdleWork(MockedJobs):
         stamp, items = self.d._recent_groups["folder:a"]
         self.d._recent_groups["folder:a"] = (stamp - seconds, items)
 
-    async def test_every_source_is_scanned_again_each_minute(self) -> None:
-        """Also a watched folder: a file sync leaves out sends it no event."""
+    def watched_in_full(self) -> None:
+        self.f.watching = self.f.watch_complete = True
+        self.f.watch_pending = 0
+
+    async def test_a_folder_not_watched_in_full_is_scanned_again_each_minute(
+        self,
+    ) -> None:
+        """inotify may miss a change there: only the minute's scan tells."""
         self.age(common.RECENT_TTL - 1)
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [])
         self.age(1)
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
+
+    async def test_a_folder_watched_in_full_is_scanned_only_when_it_changed(
+        self,
+    ) -> None:
+        """Every change in it sends an event: the minute's scan, of tens of thousands of
+        files, would find nothing new. Once in a long while it is scanned all the same."""
+        self.watched_in_full()
+        self.age(common.RECENT_TTL)
+        await self.d._refresh_recent()
+        await self.d.cmd_touch({})
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [], "neither each minute nor for the panel")
+        self.age(common.RECENT_WATCHED_TTL)
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [str(self.local)])
+
+    async def test_what_the_folder_never_syncs_is_never_listed(self) -> None:
+        """No cloud file, and unwatched in a directory left out: it would show up late."""
+        self.watched_in_full()
+        self.f.excludes = ["build/", "*.log"]
+        (self.local / "build").mkdir()
+        (self.local / "build" / "report.pdf").write_text("made\n")
+        (self.local / "app.log").write_text("line\n")
+        (self.local / "kept.md").write_text("kept\n")
+        self.events(Event(1, IN_CLOSE_WRITE, 0, "app.log"))
+        await self.d._refresh_recent()
+        self.assertEqual(self.scanned, [], "an event for it scans nothing")
+        self.events(Event(1, IN_CLOSE_WRITE, 0, "kept.md"))
+        await self.d._refresh_recent()
+        self.assertEqual(sorted(self.shown()), ["kept.md", "note.md"])
 
     async def test_the_minute_scan_leaves_out_a_source_just_scanned(self) -> None:
         self.d._recent_at -= common.RECENT_TTL
@@ -144,6 +180,45 @@ class IdleWork(MockedJobs):
         await self.d.cmd_touch({})
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [], "opened again at once")
+
+    async def test_backups_are_counted_when_they_may_have_changed(self) -> None:
+        """Not every few seconds: after a sync that changed files, after pruning, and when
+        the panel opens (the user may have deleted some by hand)."""
+        counted: list[str] = []
+        count = patch(
+            "guac.daemon.periodic._count_files",
+            lambda root: counted.append(root) or 0,
+        )
+        count.start()
+        self.addCleanup(count.stop)
+        self.d.engine_state = "running"
+        await self.d._maintain(time.time())
+        self.assertEqual(len(counted), 1, "once at start")
+        for _ in range(3):
+            await self.d._maintain(time.time())
+        self.assertEqual(len(counted), 1, "nothing changed meanwhile")
+        await self.sync({"success": True})
+        await self.d._maintain(time.time())
+        self.assertEqual(len(counted), 1, "a sync that copied nothing")
+        await self.sync({"success": True}, copied=2)
+        await self.d._maintain(time.time())
+        self.assertEqual(len(counted), 2)
+        await self.d.cmd_touch({})
+        await self.d._maintain(time.time())
+        self.assertEqual(len(counted), 3)
+
+    async def test_the_engine_is_asked_often_only_while_someone_looks(self) -> None:
+        """The bar's widget is always connected; only an open panel shows what a tick
+        brings at once. Anything moving is followed every second either way."""
+        self.d.clients.add(Mock())
+        self.assertEqual(self.d._tick_interval(), common.TICK_BACKGROUND)
+        await self.d.cmd_touch({})
+        self.assertTrue(self.d._tick_now.is_set(), "the panel's first look is fresh")
+        self.assertEqual(self.d._tick_interval(), common.TICK_IDLE)
+        self.d._looked_at -= common.LOOKING
+        self.assertEqual(self.d._tick_interval(), common.TICK_BACKGROUND)
+        self.f.job_id = 1
+        self.assertEqual(self.d._tick_interval(), common.TICK_ACTIVE)
 
     async def test_a_removed_folder_leaves_the_list(self) -> None:
         self.f.initialized = False

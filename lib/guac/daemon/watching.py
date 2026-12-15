@@ -246,7 +246,8 @@ class WatchingMixin(DaemonCore):
                     quieted.add(fid)
                     self._watch_modify(f, False)
                 continue
-            # Never-synced files and folders never wake the syncer
+            # Never-synced files and folders never wake the syncer, nor are they among the
+            # recent files: nothing to scan for
             if ev.name and self._matcher(f).ignored(
                 _relative(os.path.join(dirpath, ev.name), f.local),
                 bool(ev.mask & IN_ISDIR),

@@ -35,6 +35,15 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  // While the panel stays open, guacd keeps looking at the engine every few seconds; it
+  // goes back to a slower pace a while after the last touch (LOOKING in the daemon)
+  Timer {
+    interval: 2 * 60 * 1000
+    repeat: true
+    running: root.opened
+    onTriggered: root.service.touch()
+  }
+
   onOpenedChanged: if (opened) {
     root.service.touch()
     var view = root.panelView()
