@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -36,9 +37,7 @@ class DaemonCore:
         # Filesystem probes get their own pool: a hung FUSE stat must never starve rc calls
         self.fs_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="fs")
         # Change checks with the clouds (probing.py), two at a time
-        self.cloud_pool = concurrent.futures.ThreadPoolExecutor(
-            2, thread_name_prefix="cloud"
-        )
+        self._cloud_slots = threading.BoundedSemaphore(2)
         self._cloud_accounts: dict[str, cloud_changes.Account] = {}
         self.engine: asyncio.subprocess.Process | None = None
         self.workers: dict[str, SyncWorker] = {}  # folder id -> rclone running its sync

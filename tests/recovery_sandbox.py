@@ -116,7 +116,6 @@ class RecoverySandbox(unittest.IsolatedAsyncioTestCase):
                 await d._stop_worker(fid)
             d.rc_pool.shutdown(wait=True)
             d.fs_pool.shutdown(wait=True)
-            d.cloud_pool.shutdown(wait=True)
         self.env.stop()
         self.tmp.cleanup()
 

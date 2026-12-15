@@ -7,6 +7,7 @@ python3 tests/test_probing.py
 import asyncio
 import io
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -24,7 +25,7 @@ sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO))
 
 from guac import cloud_changes, config
-from guac.daemon import Folder
+from guac.daemon import Folder, probing
 from guac.daemon.probing import FULL_CHECK_MAX
 
 from tests.recovery_sandbox import MockedJobs
@@ -357,6 +358,55 @@ class Scheduler(Probing):
         self.assertLess(self.f.next_due, time.time(), "not pushed back")
         await self.passes()
         self.assertEqual(self.feed.calls[-3:], ["probe", "take", "bisync a"])
+
+
+class CloudCalls(MockedJobs):
+    def test_a_cloud_call_gives_up_before_guacd_stops_waiting(self) -> None:
+        self.assertLess(cloud_changes.HTTP_TIMEOUT, probing.CLOUD_TIMEOUT)
+
+    async def test_calls_given_up_on_never_run(self) -> None:
+        gate, ran = threading.Event(), []
+        self.addCleanup(gate.set)
+        with patch("guac.daemon.probing.CLOUD_TIMEOUT", 0.2):
+            hung = [asyncio.ensure_future(self.d._cloud(gate.wait, 10)) for _ in "ab"]
+            await asyncio.sleep(0.05)  # both slots taken
+            with self.assertRaises(asyncio.TimeoutError):
+                await self.d._cloud(ran.append, "waited its turn")
+            queued = asyncio.ensure_future(self.d._cloud(ran.append, "shutting down"))
+            await asyncio.sleep(0.05)
+            self.d._stop.set()
+            gate.set()
+            await asyncio.gather(*hung, queued, return_exceptions=True)
+        await asyncio.sleep(0.1)
+        self.assertEqual(ran, [])
+
+    def test_guacd_exits_without_waiting_for_a_hung_cloud_call(self) -> None:
+        script = (
+            "import asyncio, sys, time\n"
+            f"sys.path.insert(0, {str(REPO / 'lib')!r})\n"
+            "from guac.daemon import Daemon, probing\n"
+            "probing.CLOUD_TIMEOUT = 0.2\n"
+            "async def main():\n"
+            "    d = Daemon()\n"
+            "    try:\n"
+            "        await d._cloud(time.sleep, 60)\n"
+            "    except asyncio.TimeoutError:\n"
+            "        print('gave up')\n"
+            "asyncio.run(main())\n"
+        )
+        started = time.monotonic()
+        try:
+            out = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("guacd waited for the hung call before exiting")
+        self.assertEqual(out.stdout.strip(), "gave up", out.stderr)
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class Secrets(Probing):

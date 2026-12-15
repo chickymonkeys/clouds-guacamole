@@ -3,6 +3,7 @@ inotify for this device. A check costs a full listing of both sides; asking cost
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -138,12 +139,35 @@ class ProbingMixin(DaemonCore):
         return True
 
     async def _cloud(self, fn: Callable[..., Any], *args: Any) -> Any:
-        """A call to the cloud, in its own threads: one that hangs (DNS ignores timeouts)
-        must not hold up local file calls, whose timeouts mean a folder is missing."""
+        """A call to the cloud on a thread of its own, two at a time. Not in fs_pool, whose
+        timeouts mean a folder is missing, nor in any pool: Python waits for a pool's threads
+        before it exits, and a call that hangs (DNS ignores timeouts) would hold up guacd's."""
         loop = asyncio.get_running_loop()
-        return await asyncio.wait_for(
-            loop.run_in_executor(self.cloud_pool, fn, *args), CLOUD_TIMEOUT
-        )
+        answer: asyncio.Future[Any] = loop.create_future()
+
+        def settle(result: Any, error: Exception | None) -> None:
+            if answer.done():
+                return
+            if error is None:
+                answer.set_result(result)
+            else:
+                answer.set_exception(error)
+
+        def run() -> None:
+            with self._cloud_slots:
+                if answer.done() or self._stop.is_set():
+                    return  # given up on while it waited its turn
+                try:
+                    result, error = fn(*args), None
+                except Exception as e:  # noqa: BLE001 - handed to the caller
+                    result, error = None, e
+            try:
+                loop.call_soon_threadsafe(settle, result, error)
+            except RuntimeError:
+                pass  # the loop is closed: guacd is exiting
+
+        threading.Thread(target=run, name="cloud", daemon=True).start()
+        return await asyncio.wait_for(answer, CLOUD_TIMEOUT)
 
 
 def _reason(e: BaseException) -> str:
