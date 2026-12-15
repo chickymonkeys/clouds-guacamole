@@ -218,6 +218,9 @@ class Changes(unittest.TestCase):
                 "removed, and never listed",
                 {"changeType": "file", "fileId": "gone", "removed": True},
             ),
+            # Drive leaves the key out for an item without parents, and never sends []
+            ("no parents: shared, not in this Drive", change("e")),
+            ("no parents, as []", change("e", parents=[])),
         ):
             with self.subTest(why=why):
                 self.assertEqual(self.since(c), "101")
@@ -253,8 +256,7 @@ class Changes(unittest.TestCase):
             # What it can't read counts
             ("a shared drive's change", {"changeType": "drive", "driveId": "d"}),
             ("parents not a list", change("e", parents="sub")),
-            ("no parents", change("e")),
-            ("no parents, as []", change("e", parents=[])),
+            ("parents not names", change("e", parents=[["sub"]])),
             (
                 "no removed",
                 {"changeType": "file", "fileId": "e", "file": {"parents": ["e2"]}},

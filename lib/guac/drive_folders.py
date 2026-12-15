@@ -132,8 +132,12 @@ def _touches(change: Any, folder: FolderIds) -> bool:
         return True
     if removed is True:
         return False  # gone, or no longer shared: what it was, only its ID says
-    parents = file.get("parents") if isinstance(file, dict) else None
-    if removed is not False or not isinstance(parents, list) or not parents:
+    if removed is not False or not isinstance(file, dict):
+        return True
+    # No parents (Drive leaves the key out, never sends []): shared with this account and
+    # not in its Drive, or My Drive itself. Under no kept folder either way
+    parents = file.get("parents", [])
+    if not (isinstance(parents, list) and all(isinstance(p, str) for p in parents)):
         return True
     return not folder.inside.isdisjoint(parents)
 
