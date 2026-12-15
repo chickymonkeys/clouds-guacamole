@@ -161,6 +161,18 @@ class HandedToRclone(MockedJobs):
                 self.assertEqual(self.compiled.read_bytes(), data)
                 self.assertEqual(paths.filters_file().read_bytes(), data)
 
+    async def test_a_failed_start_logs_one_line(self) -> None:
+        break_filters_txt("deleted")
+        self.d._global_filters_changed()
+        self.f.next_due = 0
+        self.d.engine_state = "running"
+        with self.assertLogs("guac", "WARNING") as logged:
+            await self.d._start_due_folders()
+        self.assertEqual(len(logged.records), 1)
+        self.assertEqual(logged.records[0].levelname, "WARNING")
+        self.assertIsNone(logged.records[0].exc_info)
+        self.assertIn(str(paths.filters_file()), logged.output[0])
+
     async def test_the_old_version_resyncing_in_between_needs_no_resync(self) -> None:
         await self.start()
         as_bisync_stored(self.compiled)

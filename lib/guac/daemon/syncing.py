@@ -219,7 +219,11 @@ class SyncingMixin(DaemonCore):
             try:
                 started = await self._start_sync(f)
             except Exception as e:
-                log.exception("could not start sync of %s", f.id)
+                if isinstance(e, OSError):
+                    # One line: a missing filters.txt is retried every 15 s until it's back
+                    log.warning("could not start sync of %s: %s", f.id, e)
+                else:
+                    log.exception("could not start sync of %s", f.id)
                 # Shown on the folder, and retried soon: most causes are passing
                 if isinstance(e, OSError):
                     f.error = f"Can't use {e.filename or f.local}: {e.strerror or e}"
