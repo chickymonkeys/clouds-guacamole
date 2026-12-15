@@ -195,6 +195,28 @@ class Dropbox(Base):
         self.assertEqual(cloud.requests[2].get_header("Authorization"), "Bearer NEW")
 
 
+class Rejected(Base):
+    def test_a_token_refused_is_not_used_again_whatever_was_asked(self) -> None:
+        for kind, cursor in (
+            ("dropbox", {"cursor": "C"}),
+            ("drive", {"startPageToken": "1"}),
+        ):
+            with self.subTest(kind=kind):
+                acct = self.write(kind)
+                cloud = self.answers(401, cursor)
+                cloud.refresh_answers = [
+                    {"access_token": "REFUSED", "expires_in": 3600},
+                    {"access_token": "NEW", "expires_in": 3600},
+                ]
+                with self.assertRaises(CloudError):
+                    acct.take("x")
+                acct.take("x")
+                self.assertEqual(len(cloud.refreshes), 2)
+                self.assertEqual(
+                    cloud.requests[1].get_header("Authorization"), "Bearer NEW"
+                )
+
+
 class Drive(Base):
     def test_a_page_token_for_the_whole_account(self) -> None:
         acct = self.write("drive")

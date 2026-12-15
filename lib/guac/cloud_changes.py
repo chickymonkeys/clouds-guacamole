@@ -17,6 +17,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 # For each socket operation, not the whole call: a refresh and then a call can take twice that.
@@ -68,10 +70,10 @@ class Account:
         """A cursor for the cloud as it is now: on Dropbox for path and below, on Drive for
         the whole account."""
         kind, bearer, ident = self._session()
+        ask = partial(self._ask, bearer)
         if kind == "dropbox":
-            ans = _call(
+            ans = ask(
                 _DROPBOX + "get_latest_cursor",
-                bearer,
                 {
                     "path": f"/{path}" if path else "",
                     "recursive": True,
@@ -82,9 +84,7 @@ class Account:
             cursor = ans.get("cursor")
         else:
             query = urllib.parse.urlencode({"supportsAllDrives": "true"})
-            cursor = _call(f"{_DRIVE}/startPageToken?{query}", bearer).get(
-                "startPageToken"
-            )
+            cursor = ask(f"{_DRIVE}/startPageToken?{query}").get("startPageToken")
         if not isinstance(cursor, str) or not cursor:
             raise CloudError("no cursor in the answer")
         return f"{ident}:{cursor}"
@@ -97,16 +97,20 @@ class Account:
         if own != ident:
             # Signed in again, perhaps as someone else: this cursor says nothing about it
             raise CloudError("the account changed")
+        since = _dropbox_since if kind == "dropbox" else _drive_since
+        new = since(partial(self._ask, bearer), value)
+        return None if new is None else f"{ident}:{new}"
+
+    def _ask(
+        self, bearer: str, url: str, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One call; an access token the cloud refuses isn't used again."""
         try:
-            if kind == "dropbox":
-                new = _dropbox_since(bearer, value)
-            else:
-                new = _drive_since(bearer, value)
+            return _call(url, bearer, body)
         except CloudError as e:
             if str(e) == "HTTP 401":
                 self._forget_access(bearer)
             raise
-        return None if new is None else f"{ident}:{new}"
 
     def _session(self) -> tuple[str, str, str]:
         """The remote's type, a valid access token, and who it signs in as."""
@@ -211,8 +215,8 @@ def _set_from_environment(remote: str, kind: str) -> bool:
     return any(name.startswith(prefixes) for name in os.environ)
 
 
-def _dropbox_since(bearer: str, cursor: str) -> str | None:
-    ans = _call(_DROPBOX + "continue", bearer, {"cursor": cursor})
+def _dropbox_since(ask: Callable[..., dict[str, Any]], cursor: str) -> str | None:
+    ans = ask(_DROPBOX + "continue", {"cursor": cursor})
     entries, new = ans.get("entries"), ans.get("cursor")
     if not isinstance(entries, list):
         raise CloudError("unexpected answer")
@@ -223,7 +227,7 @@ def _dropbox_since(bearer: str, cursor: str) -> str | None:
     return new
 
 
-def _drive_since(bearer: str, token: str) -> str | None:
+def _drive_since(ask: Callable[..., dict[str, Any]], token: str) -> str | None:
     query = urllib.parse.urlencode(
         {
             "pageToken": token,
@@ -232,7 +236,7 @@ def _drive_since(bearer: str, token: str) -> str | None:
             **_DRIVE_SCOPE,
         }
     )
-    ans = _call(f"{_DRIVE}?{query}", bearer)
+    ans = ask(f"{_DRIVE}?{query}")
     changes, new = ans.get("changes", []), ans.get("newStartPageToken")
     if not isinstance(changes, list):
         raise CloudError("unexpected answer")
