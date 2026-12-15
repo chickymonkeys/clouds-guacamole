@@ -157,14 +157,12 @@ class ProbingMixin(DaemonCore):
     def _lists_ids(self, f: Folder) -> bool:
         """Whether f's Drive items are listed after its cursor is taken, for its next probe
         to count their changes only, not any in the Drive. That takes seconds: only a routine
-        check waits for it, not local edits, a sync asked for (due at 0), a first sync or a
-        resync. Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this
+        check waits for it, not local edits, a sync asked for, a first sync or a resync. Nor more than MAX_LISTINGS at once: the rest keep the account-wide rule, this
         time. A Dropbox cursor is for the folder already."""
         return (
             self.remotes.get(f.remote, {}).get("type") == "drive"
             and f.initialized
-            and f.next_due > 0
-            and not (f.dirty_since or f.resync_reason or f.force_next)
+            and not (f.dirty_since or f.asked_for or f.resync_reason or f.force_next)
             and sum(g.asking_cloud == "list" for g in self.folders.values())
             < MAX_LISTINGS
         )

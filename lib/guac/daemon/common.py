@@ -187,6 +187,9 @@ class Folder:
         default_factory=list
     )  # files the running sync is transferring
     rerun: bool = False  # "sync now" was asked while a sync was already running
+    asked_for: bool = (
+        False  # its next sync was asked for: it waits for nothing it needn't
+    )
     stopping: bool = (
         False  # its running sync is winding down, and has no result to read
     )
