@@ -20,7 +20,9 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
-HTTP_TIMEOUT = 8.0  # below guacd's own wait (probing.CLOUD_TIMEOUT): a call ends first
+# For each socket operation, not the whole call: a refresh and then a call can take twice that.
+# guacd's own wait (probing.CLOUD_TIMEOUT) bounds the whole; this frees the thread soon after
+HTTP_TIMEOUT = 8.0
 # A remote with any other option (team_drive, root_folder_id, scope, root namespace, ...) may
 # see the cloud differently from the one feed asked here: it keeps its timed full checks
 _PLAIN_KEYS = {"type", "client_id", "client_secret", "token"}

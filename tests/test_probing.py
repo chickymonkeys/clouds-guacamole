@@ -458,6 +458,35 @@ class Scheduler(Probing):
             await asyncio.gather(*self.d._tasks)
         self.assertEqual(self.feed.calls[-1], "probe", "nothing more asked")
 
+    async def test_paused_or_offline_while_the_cloud_is_asked(self) -> None:
+        def pause() -> None:
+            self.f.paused = True
+
+        def work_offline() -> None:
+            self.d.cfg["work_offline"] = True
+
+        for hold in (pause, work_offline):
+            with self.subTest(hold=hold.__name__):
+                self.feed.answer = "changed" if hold is work_offline else "same"
+                checked, taken = self.f.last_sync, self.feed.taken
+                await self.probing()
+                hold()
+                assert self.feed.gate is not None
+                self.feed.gate.set()
+                await asyncio.gather(*self.d._tasks)
+                self.assertEqual(self.f.last_sync, checked, "not shown as checked")
+                self.assertEqual(self.feed.taken, taken, "nothing more asked")
+                self.f.paused, self.d.cfg["work_offline"] = False, False
+                self.feed.gate = threading.Event()
+                self.feed.answer = "same"
+                await self.ready(self.f)
+
+    async def test_without_a_network_the_cloud_is_not_asked(self) -> None:
+        self.d.online = False
+        calls = list(self.feed.calls)
+        self.assertTrue(await self.check())
+        self.assertEqual(self.feed.calls, [*calls, "bisync a"])
+
     async def test_a_folder_that_changed_while_asked_is_not_skipped(self) -> None:
         self.f.next_due = time.time() - 1
         await self.d._start_due_folders()

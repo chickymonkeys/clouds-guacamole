@@ -35,7 +35,7 @@ class ProbingMixin(DaemonCore):
             self._cloud_accounts[remote] = acct
         return acct if acct.supported() else None
 
-    def _may_skip(self, f: Folder, now: float) -> bool:
+    def _may_skip(self: "Daemon", f: Folder, now: float) -> bool:
         """Whether f's check is left out if the cloud reports no change since its last full
         sync. Only a routine check, with nothing waiting, and with every local change seen:
         each directory watched since before that sync began."""
@@ -47,7 +47,8 @@ class ProbingMixin(DaemonCore):
             and f.watched_since <= c.at
             and f.initialized
             and not (
-                f.resync_reason
+                self._sync_held(f)
+                or f.resync_reason
                 or f.force_next
                 or f.dirty_since
                 or f.dirty_during_run
@@ -70,8 +71,8 @@ class ProbingMixin(DaemonCore):
         probe may make the check unneeded; a cursor taken before a sync lets the next check
         ask. The scheduler is woken when the answer is in."""
         acct = self._cloud_account(f.remote)
-        if acct is None:
-            return False
+        if acct is None or not self.online:
+            return False  # without a network the sync just starts, and waits as it does
         if self._may_skip(f, now):
             f.asking_cloud = "probe"
         elif f.next_cursor is None and f.watched_since and not f.backoff:
@@ -87,7 +88,13 @@ class ProbingMixin(DaemonCore):
         try:
             if f.asking_cloud == "probe" and await self._probe(f, acct):
                 return
-            if f.next_cursor is None and self.folders.get(f.id) is f:
+            # Paused, or offline, while the probe was out: nothing more is asked
+            if (
+                f.next_cursor is None
+                and self.folders.get(f.id) is f
+                and self.online
+                and not self._sync_held(f)
+            ):
                 f.asking_cloud = "cursor"
                 at = time.time()
                 try:
