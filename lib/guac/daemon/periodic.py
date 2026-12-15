@@ -430,7 +430,12 @@ class PeriodicMixin(DaemonCore):
             if f.initialized:
                 key = f"folder:{f.id}"
                 sources[key] = partial(
-                    recent.from_local_folder, f.local, f.remote, f.path, RECENT_LIMIT
+                    recent.from_local_folder,
+                    f.local,
+                    f.remote,
+                    f.path,
+                    RECENT_LIMIT,
+                    self._matcher(f).ignored_entry,
                 )
                 if f.watching and f.watch_complete and not f.watch_pending:
                     oldest[key] = RECENT_WATCHED_TTL

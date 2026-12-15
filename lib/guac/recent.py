@@ -4,7 +4,9 @@ Two local sources, both cheap to read:
   * rclone's VFS cache metadata: every file opened or written through a mount has a small
     record under vfsMeta whose modification time is updated when the file is used. So the
     newest records are the files you recently opened, served from the cache instantly.
-  * folders kept local: plain local directories, scanned with a strict entry budget.
+  * folders kept local: plain local directories, scanned with a strict entry budget. Only
+    what they sync: a file their rules leave out is no cloud file, and the daemon's watches,
+    which tell it when to scan again, never see into a directory left out.
 
 The previous design crawled the FUSE mounts every refresh, which turned each refresh into
 hundreds of remote API calls and made the file manager hang while it ran.
@@ -12,16 +14,21 @@ hundreds of remote API calls and made the file manager hang while it ran.
 
 import heapq
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+
+# (path relative to the root, whether a directory) -> whether the walk leaves it out
+Skip = Callable[[str, bool], bool]
 
 MAX_SCAN_ENTRIES = 20000
 
 
 def _walk_newest(
-    root: str, limit: int, budget: int, skip_hidden: bool
+    root: str, limit: int, budget: int, skip_hidden: bool, skip: Skip | None = None
 ) -> list[tuple[float, str, int]]:
-    """(mtime, path, size) of the newest files under root, examining at most `budget` entries."""
+    """(mtime, path, size) of the newest files under root, examining at most `budget` entries,
+    and none skip() leaves out."""
     heap: list[tuple[float, str, int]] = []
+    start = len(root.rstrip("/")) + 1
     stack = [root]
     while stack and budget > 0:
         directory = stack.pop()
@@ -39,7 +46,10 @@ def _walk_newest(
                 try:
                     if entry.is_symlink():
                         continue
-                    if entry.is_dir(follow_symlinks=False):
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if skip is not None and skip(entry.path[start:], is_dir):
+                        continue
+                    if is_dir:
                         stack.append(entry.path)
                         continue
                     st = entry.stat(follow_symlinks=False)
@@ -87,13 +97,17 @@ def from_vfs_cache(
 
 
 def from_local_folder(
-    local_root: str, remote: str, remote_path: str, limit: int
+    local_root: str,
+    remote: str,
+    remote_path: str,
+    limit: int,
+    skip: Skip | None = None,
 ) -> list[dict]:
     out = []
     if not os.path.isdir(local_root):
         return out
     for mtime, path, size in _walk_newest(
-        local_root, limit, MAX_SCAN_ENTRIES, skip_hidden=True
+        local_root, limit, MAX_SCAN_ENTRIES, skip_hidden=True, skip=skip
     ):
         rel = os.path.relpath(path, local_root)
         folder = os.path.dirname(rel)

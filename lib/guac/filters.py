@@ -200,6 +200,11 @@ class Matcher:
                 return exclude
         return False
 
+    def ignored_entry(self, rel: str, is_dir: bool) -> bool:
+        """ignored(), for a walk that never goes into a directory ignored: its parents
+        were asked already."""
+        return bool(self.rules) and self._excluded(rel + "/" if is_dir else rel)
+
     def ignored(self, rel: str, is_dir: bool = False) -> bool:
         if not self.rules or not rel or rel == ".":
             return False

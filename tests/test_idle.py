@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
@@ -37,9 +37,9 @@ class IdleWork(MockedJobs):
         self.scanned: list[str] = []
         scan = recent.from_local_folder
 
-        def counted(local: str, remote: str, path: str, limit: int) -> list[dict]:
+        def counted(local: str, *args: Any) -> list[dict]:
             self.scanned.append(local)
-            return scan(local, remote, path, limit)
+            return scan(local, *args)
 
         spy = patch.object(recent, "from_local_folder", counted)
         spy.start()
@@ -151,28 +151,20 @@ class IdleWork(MockedJobs):
         await self.d._refresh_recent()
         self.assertEqual(self.scanned, [str(self.local)])
 
-    async def test_a_file_the_sync_leaves_out_scans_its_folder_again(self) -> None:
-        """It isn't synced, but it is listed among the recent files like any other."""
+    async def test_what_the_folder_never_syncs_is_never_listed(self) -> None:
+        """No cloud file, and unwatched in a directory left out: it would show up late."""
         self.watched_in_full()
-        self.assertTrue(self.d._matcher(self.f).ignored("draft.tmp"))
-        (self.local / "draft.tmp").write_text("scratch\n")
-        self.events(Event(1, IN_CLOSE_WRITE, 0, "draft.tmp"))
-        self.assertFalse(self.f.dirty_since, "nothing to sync")
+        self.f.excludes = ["build/", "*.log"]
+        (self.local / "build").mkdir()
+        (self.local / "build" / "report.pdf").write_text("made\n")
+        (self.local / "app.log").write_text("line\n")
+        (self.local / "kept.md").write_text("kept\n")
+        self.events(Event(1, IN_CLOSE_WRITE, 0, "app.log"))
         await self.d._refresh_recent()
-        self.assertEqual(self.scanned, [str(self.local)])
-        self.assertIn("draft.tmp", self.shown())
-        self.scanned.clear()
-        (self.local / ".obsidian").mkdir()
-        self.d._wd[2] = ("a", str(self.local / ".obsidian"))
-        for wd, name in ((1, ".hidden.tmp"), (2, "workspace.json")):
-            self.d.inotify = Mock(
-                read=Mock(return_value=[Event(wd, IN_CLOSE_WRITE, 0, name)])
-            )
-            self.d._on_inotify()
+        self.assertEqual(self.scanned, [], "an event for it scans nothing")
+        self.events(Event(1, IN_CLOSE_WRITE, 0, "kept.md"))
         await self.d._refresh_recent()
-        self.assertEqual(
-            self.scanned, [], "hidden, or in a hidden folder: never listed"
-        )
+        self.assertEqual(sorted(self.shown()), ["kept.md", "note.md"])
 
     async def test_the_minute_scan_leaves_out_a_source_just_scanned(self) -> None:
         self.d._recent_at -= common.RECENT_TTL

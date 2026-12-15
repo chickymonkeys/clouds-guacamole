@@ -22,7 +22,8 @@ log = logging.getLogger("guac")
 TICK_ACTIVE = 1.0  # while anything transfers
 TICK_IDLE = 3.0  # the panel was opened lately, nothing moving
 TICK_BACKGROUND = 10.0  # nobody looking: the bar's widget is connected all the time
-LOOKING = 5 * 60  # after the panel opens, someone is taken to be looking this long
+# After the panel opens, or says it still is (every 2 min), someone is taken to be looking
+LOOKING = 5 * 60
 QUOTA_TTL = 30 * 60
 # Every source's recent files are scanned again at least this often: opening a file through
 # a mount sends no event, and a folder's events don't cover files sync leaves out
